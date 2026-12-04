@@ -105,10 +105,12 @@ jobs:
     # 所以 Intel Mac 没有预构建包,只能自己跑 packaging/build_mac.sh。
     # README 和 updater 的报错里都写明了。
     #
-    # 钉死 macos-14 而不是 macos-latest:latest 哪天挪到别的架构,
+    # 钉死具体版本而不是 macos-latest:latest 哪天挪到别的架构,
     # 出来的包名字就变了,而那个名字是自动更新认的
     # (updater._asset_name 按 platform.machine() 找)。
-    runs-on: macos-14
+    # 原来钉的 macos-14 已被 GitHub 停用(job 一启动就以「configuration
+    # 'macos-14-arm64-us-default' is not supported」取消);macos-15 同为 arm64。
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
