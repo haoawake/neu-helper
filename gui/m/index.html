@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="NEU Helper">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#f2f4f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d1118" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="stylesheet" href="m.css">
+<title>NEU Helper</title>
+</head>
+<body>
+
+<!-- ═══════════ 配对 ═══════════ -->
+<section id="pairView" class="pair" hidden>
+  <img class="pair-logo" src="icon-192.png" alt="">
+  <h1 class="pair-title">NEU Helper</h1>
+  <p class="pair-hint" data-en="On your computer open Settings → Phone, tap “New pairing code”, and type the six digits here.">在电脑上打开 设置 → 手机,点「生成配对码」,把 6 位数字填在这里。</p>
+  <form id="pairForm" class="pair-form" autocomplete="off">
+    <input id="pairCode" class="pair-code" inputmode="numeric" pattern="[0-9 ]*"
+           autocomplete="one-time-code" maxlength="7" placeholder="000000" aria-label="配对码">
+    <button id="btnPair" class="btn btn-primary" type="submit" data-en="Pair">配对</button>
+  </form>
+  <p id="pairErr" class="pair-err" role="alert" hidden></p>
+  <p class="pair-foot" data-en="Everything comes from NEU Helper on your computer, through Tailscale. The computer has to be on.">数据都来自你电脑上的 NEU Helper,经 Tailscale 传过来。电脑要开着。</p>
+</section>
+
+<!-- ═══════════ 主界面 ═══════════ -->
+<div id="appView" class="app" hidden>
+  <header class="top">
+    <div class="top-text">
+      <h1 id="topTitle" class="top-title">今日</h1>
+      <p id="topSub" class="top-sub"></p>
+    </div>
+    <div class="top-actions" id="topActions"></div>
+  </header>
+
+  <div id="offline" class="offline" role="status" hidden></div>
+  <div id="ptr" class="ptr" aria-hidden="true"><span class="ptr-dot"></span></div>
+
+  <main id="main" class="main">
+    <section class="page" id="pg-today" data-page="today"></section>
+    <section class="page" id="pg-schedule" data-page="schedule" hidden></section>
+    <section class="page" id="pg-study" data-page="study" hidden></section>
+    <section class="page" id="pg-mail" data-page="mail" hidden></section>
+    <section class="page page-chat" id="pg-chat" data-page="chat" hidden>
+      <div id="chatLog" class="chat-log"></div>
+    </section>
+  </main>
+
+  <form id="chatForm" class="chat-form" hidden>
+    <div id="chatCtx" class="chat-ctx" hidden></div>
+    <div class="chat-row">
+      <textarea id="chatInput" class="chat-input" rows="1" placeholder="问点什么…"
+                data-en-placeholder="Ask anything…" enterkeyhint="send"></textarea>
+      <button id="chatSend" class="chat-send" type="submit" aria-label="发送">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+      </button>
+    </div>
+  </form>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab is-on" data-page="today" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8.5 12.2l2.4 2.4 4.6-5"/></svg>
+      <span class="tab-label" data-en="Today">今日</span><span class="tab-badge" id="badge-today" hidden></span>
+    </button>
+    <button class="tab" data-page="schedule" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5.5" width="16" height="14.5" rx="3"/><path d="M4 10h16M9 3.5v4M15 3.5v4"/></svg>
+      <span class="tab-label" data-en="Schedule">日程</span>
+    </button>
+    <button class="tab" data-page="study" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5C6.5 4.2 9.3 4.2 12 6c2.7-1.8 5.5-1.8 8-.5V19c-2.5-1.3-5.3-1.3-8 .5-2.7-1.8-5.5-1.8-8-.5zM12 6v13.5"/></svg>
+      <span class="tab-label" data-en="Study">学业</span><span class="tab-badge" id="badge-study" hidden></span>
+    </button>
+    <button class="tab" data-page="mail" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="3"/><path d="M4.5 7.5l7.5 5.5 7.5-5.5"/></svg>
+      <span class="tab-label" data-en="Mail">邮件</span><span class="tab-badge" id="badge-mail" hidden></span>
+    </button>
+    <button class="tab" data-page="chat" role="tab">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17.5V7a3 3 0 013-3h8a3 3 0 013 3v6a3 3 0 01-3 3H9l-4 3.5z"/></svg>
+      <span class="tab-label" data-en="Chat">对话</span>
+    </button>
+  </nav>
+</div>
+
+<!-- ═══════════ 详情抽屉(作业 / 邮件 / 简报 / 一门课的成绩 / 历史对话) ═══════════ -->
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet-head">
+    <button id="sheetBack" class="icon-btn" aria-label="返回">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg>
+    </button>
+    <h2 id="sheetTitle" class="sheet-title"></h2>
+  </div>
+  <div id="sheetBody" class="sheet-body"></div>
+</div>
+
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script src="m.js"></script>
+</body>
+</html>

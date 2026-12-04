@@ -1,4 +1,5 @@
 import ast
+from datetime import datetime
 import importlib
 import io
 import json
@@ -6,9 +7,11 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+import briefings
 import chat_bridge
 import mailbox
 import platform_id
@@ -102,10 +105,77 @@ class ChatRegressionTests(unittest.TestCase):
         runner.pending_date = '2026-09-23'
         runner.store = MagicMock()
         session = chat_bridge.ChatSession(ROOT)
-        session.last_text = 'complete briefing'
+        text = 'PA5 还剩 15 小时,状态仍是 unsubmitted;除此之外 Canvas 上连着第二天一个数字没动。'
+        session.last_text = text
         session.succeeded = True
         runner.on_session_done(session)
-        runner.store.put.assert_called_once_with('2026-09-23', 'complete briefing', 0.0)
+        runner.store.put.assert_called_once_with('2026-09-23', text, 0.0)
+
+    def test_preamble_only_briefing_is_retried_then_kept(self):
+        # 2026-11-28:模型只说了一句开场白就收工,被当成当天的简报存了下来
+        runner = object.__new__(BriefingRunner)
+        runner.store = MagicMock()
+        session = chat_bridge.ChatSession(ROOT)
+        session.last_text = "I'll run the briefing."
+        session.succeeded = True
+        for _ in range(briefings.SHORT_RETRIES):
+            runner.pending_date = '2026-11-28'
+            runner.on_session_done(session)
+            runner.store.put.assert_not_called()
+        runner.pending_date = '2026-11-28'
+        runner.on_session_done(session)      # 再短也不能无限重跑
+        runner.store.put.assert_called_once()
+
+    def test_usage_limit_briefing_waits_for_reset(self):
+        store = MagicMock()
+        store.has.return_value = False
+        session = MagicMock()
+        session.is_busy.return_value = False
+        runner = BriefingRunner(store, session, lambda: None,
+                                hour_provider=lambda: 0,
+                                prompt_builder=lambda s, d: 'daily-briefing')
+        runner.pending_date = '2026-11-30'
+        failed = chat_bridge.ChatSession(ROOT)
+        failed.last_error = "本次回答异常结束:You've hit your session limit · resets 5:30pm (America/Los_Angeles)"
+        runner.on_session_done(failed)
+        store.put.assert_not_called()
+        self.assertGreater(runner._not_before, time.time())
+        got = runner.trigger()
+        self.assertFalse(got['started'])
+        session.send_async.assert_not_called()
+        self.assertTrue(runner.trigger(force=True)['started'])    # 手点的照跑
+        runner._not_before = time.time() - 1
+        session.send_async.reset_mock()
+        self.assertTrue(runner.trigger()['started'])
+
+    def test_is_error_result_is_failure_and_keeps_reason(self):
+        session = chat_bridge.ChatSession(ROOT)
+        said = "You've hit your session limit · resets 5:30pm (America/Los_Angeles)"
+
+        def stream(_):
+            session._handle({'type': 'result', 'subtype': 'success', 'is_error': True,
+                             'result': said})
+            return True
+
+        with patch.object(session, '_stream', side_effect=stream):
+            session._run('daily-briefing')
+        self.assertFalse(session.succeeded)
+        self.assertIn('resets 5:30pm', session.last_error)
+
+    def test_usage_reset_time_parsing(self):
+        now = datetime(2026, 11, 30, 14, 0)
+        at = chat_bridge.usage_reset_at
+        self.assertEqual(at("You've hit your session limit · resets 5:30pm (America/Los_Angeles)", now),
+                         datetime(2026, 11, 30, 17, 30))
+        self.assertEqual(at("You've hit your session limit · resets 2am (America/Los_Angeles)", now),
+                         datetime(2026, 12, 1, 2, 0))
+        self.assertEqual(at("limit · resets 12am", now), datetime(2026, 12, 1, 0, 0))
+        self.assertEqual(at("weekly limit · resets Dec 3, 5pm (America/Los_Angeles)", now),
+                         datetime(2026, 12, 3, 17, 0))
+        self.assertEqual(at("limit · resets Jan 2 at 9am", datetime(2026, 12, 30, 8, 0)),
+                         datetime(2027, 1, 2, 9, 0))
+        self.assertIsNone(at("claude 报错:model wrote broken JSON", now))
+        self.assertIsNone(at("", now))
 
     def test_callback_finishes_before_done_and_unlock(self):
         def done(session):
@@ -151,6 +221,57 @@ class MailRegressionTests(unittest.TestCase):
                 self.assertIsNone(err)
                 self.assertFalse(any(m['unread'] for m in msgs))
                 self.assertFalse(any(m['id'] == 'test#2' for m in msgs))
+
+    def test_every_connection_has_a_timeout(self):
+        # 没有超时 = 连接死了就无限等。2026-11-28 收信线程就这样卡了两天多
+        with patch.object(mailbox.imaplib, 'IMAP4_SSL') as ssl:
+            mailbox.imap_probe(self.acc)
+        self.assertEqual(ssl.call_args.kwargs.get('timeout'), mailbox.IMAP_TIMEOUT)
+        src = (ROOT / 'mailbox.py').read_text(encoding='utf-8')
+        self.assertEqual(src.count('imaplib.IMAP4_SSL('), 1)        # 只有 _connect 里那一处
+        self.assertNotIn('settimeout(None)', src)
+
+    def test_stuck_fetch_is_abandoned_and_cannot_clobber_the_next(self):
+        release = threading.Event()
+        calls = []
+
+        def fetch(acc, **_):
+            calls.append(1)
+            if len(calls) == 1:              # 第一轮:卡在一条死连接上
+                release.wait(5)
+                return [], 'stale error'
+            return [], None
+
+        def wait_idle(f):
+            for _ in range(200):
+                if not f.state['running']:
+                    return
+                time.sleep(0.01)
+
+        store = MagicMock()
+        store.ids.return_value = set()
+        store.merge.return_value = 0
+        store.unread_count.return_value = 0
+        store.updated.return_value = None
+        saved = []
+        with patch.object(mailbox, '_read_creds', return_value={'accounts': [self.acc]}), \
+                patch.object(mailbox, 'imap_fetch', side_effect=fetch), \
+                patch.object(mailbox, '_save_account', side_effect=saved.append):
+            f = mailbox.MailFetcher(store)
+            self.assertTrue(f.fetch_now())
+            self.assertFalse(f.fetch_now())             # 刚开跑:照旧不重复起
+            f._started -= mailbox.FETCH_STUCK_SECONDS + 1
+            self.assertTrue(f.fetch_now())              # 卡太久:作废,另起一轮
+            wait_idle(f)
+            self.assertFalse(f.state['running'])
+            self.assertIsNotNone(f.state['last'])
+            release.set()                               # 卡住的那一轮这才回来
+            for t in [t for t in threading.enumerate() if t.name == 'mailfetch']:
+                t.join(2)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(f.state['running'])
+        self.assertNotIn('stale error', ' '.join(f.state['errors']))
+        self.assertFalse(any(s.get('last_error') == 'stale error' for s in saved))
 
     def test_partial_batch_progress_survives_disconnect(self):
         client = MagicMock()

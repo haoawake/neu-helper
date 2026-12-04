@@ -61,10 +61,11 @@ jobs:
         with:
           python-version: '3.13'
 
-      # requests = Canvas API,flask = 本地后端,pywebview = 窗口。
+      # requests = Canvas API,flask = 本地后端,pywebview = 窗口,
+      # qrcode = 手机配对的二维码(没有它设置页只显示链接)。
       # 和 install.ps1 里装的是同一份清单。
       - name: install deps
-        run: python -m pip install --upgrade pip pyinstaller requests flask pywebview
+        run: python -m pip install --upgrade pip pyinstaller requests flask pywebview qrcode
 
       # version.py 是版本号唯一的来源。它和 tag 对不上的话,应用里的更新检查会
       # 永远错在一个方向上("总是最新"或者"总有更新"),而且极难从用户的报告里查出来。

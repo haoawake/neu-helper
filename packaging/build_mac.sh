@@ -33,7 +33,7 @@ say "python: $PY"
 say "checking build dependencies"
 "$PY" -m pip install --quiet --upgrade pyinstaller 2>/dev/null \
   || "$PY" -m pip install --quiet --upgrade --user --break-system-packages pyinstaller
-for pkg in requests flask pywebview pyobjc-core pyobjc-framework-Cocoa \
+for pkg in requests flask pywebview qrcode pyobjc-core pyobjc-framework-Cocoa \
            pyobjc-framework-Quartz pyobjc-framework-WebKit; do
   "$PY" -c "from importlib.metadata import version; version('$pkg')" 2>/dev/null \
     || "$PY" -m pip install --quiet "$pkg" 2>/dev/null \

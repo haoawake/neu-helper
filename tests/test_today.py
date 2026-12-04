@@ -75,6 +75,27 @@ class TodayTests(unittest.TestCase):
         self.assertEqual(out['items'][0]['group'], 'today')
         self.assertEqual(out['items'][0]['target']['date'], self.now.date().isoformat())
 
+    def test_class_that_already_ended_today_drops_off(self):
+        wd = (self.now.weekday()+1) % 7                                     # now is 12:00
+        done = dict(id='am', title='Morning class', weekday=wd, start='09:00', end='11:00')
+        later = dict(id='pm', title='Afternoon class', weekday=wd, start='14:00', end='15:00')
+        no_end = dict(id='x', title='Open-ended', weekday=wd, start='08:00')
+        ids = [r['id'] for r in self.build(schedule={'items': [done, later, no_end]})['items']]
+        self.assertFalse(any(i.startswith('schedule:am:') for i in ids))
+        self.assertTrue(any(i.startswith('schedule:pm:') for i in ids))
+        self.assertTrue(any(i.startswith('schedule:x:') for i in ids))
+        # Next week's occurrence of the morning class is still listed.
+        nxt = dict(done, weekday=(wd+1) % 7)
+        self.assertEqual(len(self.build(schedule={'items': [nxt]})['items']), 1)
+
+    def test_mail_event_that_already_ended_drops_off(self):
+        day = self.now.date().isoformat()
+        events = [dict(id='a', title='Talk', date=day, start='10:00', end='11:00', mid='m1'),
+                  dict(id='b', title='Interview', date=day, start='15:00', end='16:00', mid='m2'),
+                  dict(id='c', title='Deadline', date=day, start='09:00', mid='m3')]
+        ids = [r['id'] for r in self.build(events=events)['items']]
+        self.assertEqual(sorted(ids), ['event:b', 'event:c'])
+
     def test_persistence_undo_and_invalid_snooze(self):
         with tempfile.TemporaryDirectory(prefix='today-test-', dir=ROOT) as folder:
             path = Path(folder)/'actions.json'

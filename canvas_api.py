@@ -543,6 +543,43 @@ class CanvasClient:
             tmp.replace(dest)      # 下完再改名,半个文件不会被当成下好了
         return total
 
+    def missing(self, course_ids: set[int] | None = None, days: int = 30) -> list[dict]:
+        """已经过了截止、还没交的作业(Canvas 自己判的 missing)。
+
+        planner/items 是**从今天起**往后取的(见 upcoming),昨天截止、没交的那份
+        会从待办里直接消失 —— 偏偏这种最要紧。这个接口一次就能拿全。
+
+        只看最近 `days` 天:实测这个接口会带出上学期复制过来的、截止日期比开学
+        还早的旧作业,那些不是真欠着的。形状和 upcoming() 的条目对齐,方便合并。
+        """
+        raw = self.get_all("/users/self/missing_submissions", max_pages=3)
+        out = []
+        for a in raw if isinstance(raw, list) else []:
+            cid = a.get("course_id")
+            if course_ids is not None and cid not in course_ids:
+                continue
+            due = a.get("due_at")
+            d = days_left(due)
+            if d is None or d < -days or d >= 0:
+                continue
+            out.append({
+                "title": a.get("name") or "(无标题)",
+                "type": "assignment",
+                "key": f"assignment:{a.get('id')}",
+                "plannable_id": a.get("id"),
+                "course_id": cid,
+                "due_local": to_local(due),
+                "due_utc": due,
+                "days_left": round(d, 2),
+                "points": a.get("points_possible"),
+                "submitted": False,
+                "graded": False,
+                "missing": True,
+                "url": a.get("html_url"),
+            })
+        out.sort(key=lambda x: x["days_left"])
+        return out
+
     def upcoming(self, days: int = 21,
                  course_ids: set[int] | None = None) -> list[dict]:
         """planner/items 把作业、讨论、quiz、日程聚合在一起,是最省事的待办源。

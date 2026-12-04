@@ -12,6 +12,12 @@
 #    简报、偏好(里面有"我的情况"那几条)、日志、备忘录、单实例锁
 data/
 
+# ── 评测交换用的包(triage_eval export):里面是邮件正文。
+#    默认导出到项目根目录,不在 data/ 底下,所以单独挡一道
+*.triage-bundle.json
+#    课堂展示的讲稿,只留在本机
+triage_eval/talk/
+
 # ── 这台机器上"我自己的东西"
 #    CLAUDE.md 装着我的课程对照表和个人情况 —— 仓库里放的是
 #    CLAUDE.example.md,第一次用复制一份再填

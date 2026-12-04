@@ -6,21 +6,26 @@
 任何 prompt。这是这个模块存在的理由 —— 82 封信分析一次几毛钱,但要是每天简报
 都把 60 封正文重念一遍,那就是每天几毛钱、而且大部分是重复的。
 
-调用形状是实测出来的(见 scratchpad/probe_eval.py):
+调用形状是实测出来的(见 scratchpad/probe_eval.py、probe_tools.py):
 
   claude -p --output-format json --model sonnet
          --system-prompt <两句话> --strict-mcp-config --restricted
+         --tools "" --json-schema <RESULT_SCHEMA> --no-session-persistence
 
 - **prompt 走 stdin**,不走 argv。Windows 命令行上限 32767 字符,一批 25 封
   正文就能到 10KB,走 argv 早晚要撞墙
 - `--system-prompt` 把默认那套系统提示整个换掉;`--strict-mcp-config` 让它
   忽略 canvas 那个 MCP server(否则 9 个工具的定义白占上下文);`--restricted`
   砍掉执行类工具。这是个纯分类任务,不需要任何工具
-- `--model` 可配。sonnet 实测 20 封 $0.10 / 16 秒,质量够用(它认得出
-  「某某公寓」是我的住处、领英推送是求职噪音);嫌贵可以在设置里换 haiku
+- 后面三个开关各自的理由见 call_claude 上面那段
+- `--model` 可配。sonnet 质量够用(它认得出「某某公寓」是我的住处、领英推送
+  是求职噪音)。**换 haiku 不见得更省**:CLI 默认开着思考,实测同样 5 封
+  haiku 87 秒 $0.070、sonnet 35 秒 $0.067 —— 省钱的大头是思考,不是模型
 
-返回的是干净 JSON(实测不带 ```` ``` ```` 围栏),但解析仍然做了剥围栏的兜底 ——
-模型输出格式不是合同,不能赌。
+有结构化输出时结果是 CLI 校验过的对象;老版本 CLI 没有这个开关,退回让模型
+直接吐 JSON —— 那条路的解析做了剥围栏、捞残片的兜底,模型输出格式不是合同。
+
+这一层的准确率有一套单独的评测(triage_eval/),和人工标注对着量。
 """
 from __future__ import annotations
 
@@ -30,10 +35,11 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from chat_bridge import find_claude
+from chat_bridge import find_claude, usage_reset_at
 
 from desktop import NO_WINDOW as _NO_WINDOW  # 起子进程的标志位,见 desktop.py
 
@@ -44,7 +50,10 @@ BATCH = 25
 MAX_PER_RUN = 120
 # 一封信试这么多次还不行就先放下 —— 不然它会拖着每一轮过目一起失败
 GIVE_UP_AFTER = 3
+# 一次调用最少等多久。真正用的是 batch_timeout —— 模型默认开着思考,
+# 实测 sonnet 5 封 35 秒、haiku 5 封 87 秒,一批 25 封固定等 180 秒是必超时的
 TIMEOUT = 180
+TIMEOUT_PER_MAIL = 15
 # 存档上限。掉出来的是最老的 —— 那些邮件早就滚出 mail.json 了
 KEEP = 2000
 
@@ -76,6 +85,45 @@ DEFAULT_TAGS = list(TAG_DEFS)
 
 SYSTEM = ("你是一个邮件分类器。只输出 JSON,不解释、不寒暄、不要用 markdown 围栏。"
           "不要调用任何工具。")
+
+# 结构化输出的形状。**根必须是对象**,所以数组包了一层 items ——
+# _as_list 认得这一层,两条路(有没有 --json-schema)解析走的是同一个函数。
+# 只管形状;取值范围、序号对不对照样由 parse_result 把关,schema 不是闸门
+_EVENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "date": {"type": "string"}, "start": {"type": "string"},
+        "end": {"type": "string"}, "title": {"type": "string"},
+        "kind": {"type": "string", "enum": ["meet", "due", "other"]},
+        "tz": {"type": "string"},
+    },
+    "required": ["date", "title", "kind"],
+    "additionalProperties": False,
+}
+RESULT_SCHEMA = {
+    "type": "object",
+    "properties": {"items": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "i": {"type": "integer"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "level": {"type": "integer", "enum": [0, 1, 2, 3]},
+            "summary": {"type": "string"},
+            "why": {"type": "string"},
+            "links": {"type": "array", "items": {
+                "type": "object",
+                "properties": {"n": {"type": "integer"},
+                               "label": {"type": "string"}},
+                "required": ["n", "label"],
+                "additionalProperties": False}},
+            "events": {"type": "array", "items": _EVENT_SCHEMA},
+        },
+        "required": ["i", "tags", "level", "summary", "why", "links", "events"],
+        "additionalProperties": False,
+    }}},
+    "required": ["items"],
+    "additionalProperties": False,
+}
 
 LEVELS = {3: "要紧", 2: "留意", 1: "普通", 0: "噪音"}
 ICONS = {3: "◎", 2: "▲", 1: "·", 0: "○"}
@@ -286,6 +334,20 @@ def build_prompt(msgs: list[dict], facts, tags, tzname: str = "") -> str:
         "  1 = 普通,知道就行",
         "  0 = 噪音(营销、自动通知、社交网站推送)",
         "",
+        # 「今天」以信的日期为准。claude -p 每次调用都会带上运行当天的日期,
+        # 补过目老邮件、或者评测重跑几周前的信时,模型会拿那个日期去比,
+        # 把当时还剩好几天的截止当成"已经过了"而降级
+        "**急不急、期限过没过,以这封信的日期为准**(每封下面都给了),",
+        "不是你看到的今天 —— 这些信可能隔了几天甚至几周才拿来过目。",
+        "",
+        # 同一个来源:claude -p 还会带上登录账号的邮箱。那是跑这个程序的
+        # Claude 账号,和收件箱常常不是一个(收件箱是 QQ 邮箱、账号是学校邮箱;
+        # 评测里另一个人的信也在这个账号下判),拿它去对收件人会把真发给
+        # 我的信当成"不是给我的"
+        "你的上下文里可能带着某个账号的邮箱或名字 —— 那是运行这个程序的账号,",
+        "**不一定是这个收件箱的主人**。信和我有没有关系,按信本身和「我的情况」",
+        "判断,别拿那个邮箱去对收件人。",
+        "",
         # 「我的情况」原来只在开头摆了一段,模型经常当背景资料看过就忘。
         # 这里把它提成**硬判据**并要求在 why 里点名 —— 说不出哪条依据的
         # 判断,基本就是套了通用标准
@@ -297,7 +359,10 @@ def build_prompt(msgs: list[dict], facts, tags, tzname: str = "") -> str:
         "  · 说了在找什么(实习、房子)—— 沾这件事的信往上提一级",
         "  · 没提到过的公司发来的推广 —— 那才是 0",
         "只要级别是靠某一条「我的情况」定下来的,**在 why 里点名那一条**",
-        "(比如「你填了住在 27north,这是房东发的」)。",
+        # 示例一律用虚构的名字。原来这里和下面的链接示例抄的是开发者自己
+        # 收件箱里的东西(公寓名、某次活动、某门课号)—— 评测时那几封信等于
+        # 在 prompt 里给了答案,换个用户又全是噪音(见 triage_eval)
+        "(比如「你填了住在 Maple Court 公寓,这是房东发的」)。",
         "",
         # 实测里 5 封验证码全被判成 2 —— 模型把"账号安全"当成了要紧事。
         # 验证码用过就没价值了,但"我没发起过的"密码修改提醒是真要紧,得分开说
@@ -335,7 +400,7 @@ def build_prompt(msgs: list[dict], facts, tags, tzname: str = "") -> str:
         "    催促。有没有用他自己会看",
         "  · 不要复述主题,也不要客套(「您好」「此邮件旨在」)",
         "  · 有具体的数字、日期、金额、地点就**写进去** —— 摘要的价值全在这儿。",
-        "    「9/21 10 点前交表单」比「提醒你尽快完成」有用一百倍",
+        "    「10/3 10 点前交表单」比「提醒你尽快完成」有用一百倍",
         "  · **验证码 / 一次性密码要直接写在最前面。** 这种信的全部价值就是那",
         "    几位数字,让人再点开一次是白费事。写成「验证码 123456」开头,",
         "    后面再补一句是哪个服务的。右下角那条弹窗直接显示 summary,",
@@ -352,8 +417,8 @@ def build_prompt(msgs: list[dict], facts, tags, tzname: str = "") -> str:
         "  · 同一个目标出现多次,只挑一条",
         "  · label 是**一句话**(10~22 字),说清点进去能干什么、和我有什么关系。",
         "    像跟人说话那样,别写域名、别照抄链接文字。比如:",
-        "      填这个表报名 Research Rush,9/21 前截止",
-        "      看 CS5800 新发的那次作业",
+        "      填这个表报名秋季招聘会,10/3 前截止",
+        "      看这门课新发的那次作业",
         "      改这门课的通知设置",
         "  · 判断标准是上面「我的情况」—— 对我有用才算有用",
         "",
@@ -764,6 +829,120 @@ def gate_events(events: list[dict], tags: list[str], trusted: bool) -> list[dict
     return [] if CHANNEL_TAGS & set(tags or []) else events
 
 
+# ── 调 claude 这一步
+#
+# 三个"瘦身"开关,都是实测出来的(scratchpad/probe_tools.py,同一个两封信的
+# 小 prompt):
+#
+#   --tools ""                 内置工具一个都不挂。`--restricted` 只砍执行类,
+#                              Read/Grep/Edit 那一串定义还在,每次调用白背两万多
+#                              token 的缓存写入 —— 探针从 $0.052 降到 $0.007
+#   --json-schema              结构化输出,CLI 按 schema 校验。这是"摘要里出现
+#                              英文双引号就整封作废"的根治:实测模型会写出
+#                              `提到"Bay Area"也符合` 这种没转义的引号,
+#                              那封信三次都解析不了,最后被判成「没过目」
+#   --no-session-persistence   不落会话记录。每次过目都是一次性的,记下来只会
+#                              把邮件正文在 ~/.claude 底下多存一份
+#
+# 都是新版 CLI 才有的。老版本不认会报 unknown option —— 认出来之后这个进程
+# 里就不再带它,退回原来的形状。
+_LEAN_FLAGS = ("--tools", "--json-schema", "--no-session-persistence")
+_unsupported: set[str] = set()
+
+# 失败信息里出现这些字样,算"调用本身坏了"而不是"这批信有问题"。
+# **宁可多认**:认错的代价是这一轮停下、下一轮再来;漏认的代价是一整批信
+# 被白白记上一次失败
+_SYSTEMIC = ("limit", "credit", "login", "log in", "authenticat", "api key",
+             "unauthorized", "forbidden", "overloaded", "network", "connection",
+             "econn", "enotfound", "socket", "proxy", "certificate")
+
+
+def batch_timeout(n: int) -> int:
+    """一批 n 封等多久。超时不是终点 —— _work 会把它对半拆开再跑 ——
+    但每超时一次就白等一整轮,所以按批的大小给够。"""
+    return max(TIMEOUT, 30 + TIMEOUT_PER_MAIL * n)
+
+
+class CallError(RuntimeError):
+    """这次调用本身没成:没装 claude、没登录、用量到顶、断网。
+
+    和"模型回了一坨解析不了的东西"是两回事 —— **这不是哪封信的错**。
+    原来两种错不分,用量一到顶,那一轮里排着的几十封信全被记上一次失败,
+    三轮之后一起变成「没过目」。
+    """
+
+
+def call_claude(prompt: str, model: str, schema: dict | None = None,
+                cwd=None, timeout: int = TIMEOUT, effort: str = "",
+                thinking: bool | None = None, system: str | None = None) -> dict:
+    """跑一次 `claude -p`,返回 {raw, structured, env, secs}。
+
+    raw 是交给 parse_result 的文本:有结构化输出就把它序列化回去,没有就是
+    模型的原话。env 是 CLI 的结果信封(用量、花费、模型名都在里面)——
+    评测那边要靠它记账,所以原样带出去。
+
+    thinking=False 关掉模型的思考;None 是 CLI 的默认(开着)。这是成本和
+    延迟的大头:同样 5 封信,haiku 开着思考 87 秒 $0.070、关掉 9 秒 $0.024
+    (`--effort low` 对 haiku 不起作用,实测反而想了一万四千 token)。
+    应用里先不动它 —— 关掉之后分得准不准,要评测说了算。
+
+    失败分两种抛:调用本身的错抛 CallError;别的(超时、模型报错)照常抛,
+    调用方按"这批信有问题"处理。
+
+    system 默认是分类器那句;评测生成合成邮件(triage_eval/synth.py)时换掉。
+    """
+    exe = find_claude()
+    if not exe:
+        raise CallError("找不到 claude 命令")
+    while True:
+        argv = [exe, "-p", "--output-format", "json", "--model", model,
+                "--system-prompt", system or SYSTEM, "--strict-mcp-config", "--restricted"]
+        if "--tools" not in _unsupported:
+            argv += ["--tools", ""]
+        if schema is not None and "--json-schema" not in _unsupported:
+            argv += ["--json-schema", json.dumps(schema)]
+        if "--no-session-persistence" not in _unsupported:
+            argv += ["--no-session-persistence"]
+        if effort:
+            argv += ["--effort", effort]
+        if thinking is not None:
+            argv += ["--settings",
+                     json.dumps({"alwaysThinkingEnabled": bool(thinking)})]
+        t0 = time.monotonic()
+        p = subprocess.run(
+            argv, input=prompt, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            cwd=str(cwd) if cwd else None,
+            timeout=timeout, creationflags=_NO_WINDOW)
+        secs = time.monotonic() - t0
+        said = f"{p.stderr or ''}\n{p.stdout or ''}".strip()
+        if p.returncode != 0 and "unknown option" in said.lower():
+            bad = {f for f in _LEAN_FLAGS if f in said} or set(_LEAN_FLAGS)
+            if not bad - _unsupported:
+                raise CallError(said[:200])
+            _unsupported.update(bad)
+            print(f"[mailai] 这个版本的 claude 不认 {', '.join(sorted(bad))},"
+                  f"去掉再试", file=sys.stderr, flush=True)
+            continue
+        break
+    try:
+        env = json.loads(p.stdout or "")
+    except json.JSONDecodeError:
+        env = None
+    if not isinstance(env, dict):
+        # 连结果信封都没有:CLI 自己没起来(没登录、崩了)
+        raise CallError(f"claude 退出码 {p.returncode}:{said[:200]}")
+    if env.get("is_error") or p.returncode != 0:
+        msg = str(env.get("result") or said).strip()[:200]
+        if env.get("api_error_status") or any(k in msg.lower() for k in _SYSTEMIC):
+            raise CallError(msg)
+        raise RuntimeError(f"claude 报错:{msg}")
+    st = env.get("structured_output")
+    raw = (json.dumps(st, ensure_ascii=False) if st is not None
+           else str(env.get("result") or ""))
+    return {"raw": raw, "structured": st, "env": env, "secs": round(secs, 2)}
+
+
 class Analyzer:
     """后台把还没过目的邮件分批送去分析。
 
@@ -787,6 +966,10 @@ class Analyzer:
         # 每封信失败过几次。**只在内存里** —— 重启之后再给它一次机会是对的
         # (模型当天的脾气、网络、超时都可能是一次性的)
         self._fails: dict[str, int] = {}
+        # 额度用完时记下恢复的时刻(epoch 秒),在那之前自动触发的一律不跑。
+        # 每轮收信结束都会催一次过目(两分钟一次),额度要到傍晚才恢复的话,
+        # 原来那就是几百次注定失败的调用 —— 日志里一屏一屏的 "hit your limit"
+        self._retry_at = 0.0
         self.state = {"running": False, "done": 0, "total": 0, "last": None,
                       "cost": 0.0, "errors": [], "model": ""}
 
@@ -797,6 +980,8 @@ class Analyzer:
         d["errors"] = list(d["errors"])[-3:]
         d["pending"] = len(self.pending())
         d["analyzed"] = self.tags.count()
+        d["paused_until"] = (datetime.fromtimestamp(self._retry_at).strftime("%H:%M")
+                             if time.time() < self._retry_at else "")
         return d
 
     def _emit(self) -> None:
@@ -809,14 +994,31 @@ class Analyzer:
     # ── 待办
 
     def pending(self, limit: int | None = None) -> list[dict]:
-        """本地有、但还没过目的。新的排前面 —— 先分析用户马上会看到的那些。"""
-        out = [m for m in self.store.all(limit=10000) if not self.tags.has(m["id"])]
+        """本地有、但还没过目的。新的排前面 —— 先分析用户马上会看到的那些。
+
+        上次「过目失败」的也算。那条结论只是"先放下"的记号,不是定论;
+        原来它一写进存档就再也不会被重试,日志里那句"重启会再试"是空话。
+        现在只有**这个进程里**已经试够次数的才跳过 —— _fails 只在内存里,
+        重启就清零。
+        """
+        out = []
+        for m in self.store.all(limit=10000):
+            a = self.tags.get(m["id"])
+            if not a or (a.get("failed")
+                         and self._fails.get(m["id"], 0) < GIVE_UP_AFTER):
+                out.append(m)
         return out[:limit] if limit else out
 
     # ── 跑
 
-    def analyze_now(self, force_all: bool = False) -> bool:
-        """返回有没有真的开跑(已经在跑、或者没什么可分析的都返回 False)。"""
+    def analyze_now(self, force_all: bool = False, manual: bool = False) -> bool:
+        """返回有没有真的开跑(已经在跑、或者没什么可分析的都返回 False)。
+
+        manual=True 是用户手点的:额度用完的冷却期里也照跑 —— 他可能刚换了
+        账号、或者就想看看恢复了没有。自动触发的(收信之后顺手催一次)要等冷却过去。
+        """
+        if not manual and time.time() < self._retry_at:
+            return False
         if force_all:
             self.tags.clear()
         if not self.pending():
@@ -830,12 +1032,14 @@ class Analyzer:
         threading.Thread(target=self._run, daemon=True, name="mailai").start()
         return True
 
-    def _give_up(self, batch: list[dict]) -> None:
-        """这一批失败了:记一笔;试够 GIVE_UP_AFTER 次的,别再试了。
+    def _give_up(self, batch: list[dict], exc: Exception | None = None) -> None:
+        """这几封失败了:记一笔;试够 GIVE_UP_AFTER 次的,这个进程里别再试了。
 
         不摘出去的话它会**每一轮都重来一次**,每次都要花钱 —— 用户看到的
         就是"过目失败"反复出现。写一条明着标了 failed 的结论把它摘出去,
-        界面上仍然看得出这封没被真正判断过。
+        界面上仍然看得出这封没被真正判断过;重启之后 pending 会再捡起它。
+
+        只有**单封**跑还失败才走到这里(见 _work),所以这一笔记得是准的。
         """
         done = {}
         for m in batch:
@@ -845,12 +1049,48 @@ class Analyzer:
             if n >= GIVE_UP_AFTER:
                 done[mid] = {"tags": ["未分类"], "level": 1, "summary": "",
                              "why": f"AI 没能过目这封(试了 {n} 次)",
+                             "error": f"{type(exc).__name__}: {exc}"[:200] if exc else "",
                              "failed": True, "at": _now(),
                              "model": self.model_getter() or ""}
         if done:
             self.tags.put_many(done)
             print(f"[mailai] {len(done)} 封试了 {GIVE_UP_AFTER} 次还是不行,"
                   f"先放下(重启应用会再试)", file=sys.stderr, flush=True)
+
+    def _note(self, exc: Exception, n: int) -> None:
+        """失败原因进界面的横幅,**也进日志**。原来只进横幅 —— 下一轮一开跑
+        就清掉了,日志里只剩一百多行"试了 3 次还是不行",为什么不行无从查起。"""
+        msg = f"{type(exc).__name__}: {exc}"[:200]
+        self.state["errors"].append(msg)
+        print(f"[mailai] {n} 封这一趟没成:{msg}", file=sys.stderr, flush=True)
+
+    def _work(self, batch: list[dict]) -> None:
+        """跑一批。失败了就**对半拆开再跑**,一直拆到单封 —— 只有单封还失败,
+        才算到那封信头上。
+
+        原来一批失败就给这批的每一封都记一次:25 封里只要有一封让模型吐出坏
+        JSON(或者这一批大到超时),另外 24 封陪着一起记账,三轮之后一起被判成
+        「没过目」。邮件越多批越满,连坐越多 —— 邮件一多就不分级了,病根在这。
+
+        调用本身的错(CallError)不拆,原样往上抛:拆了也是一样的错,还多花几次。
+        """
+        try:
+            miss = self._do_batch(batch)
+        except CallError:
+            raise
+        except Exception as exc:
+            self._note(exc, len(batch))
+            if len(batch) == 1:
+                self._give_up(batch, exc)
+                return
+            half = len(batch) // 2
+            self._work(batch[:half])
+            self._work(batch[half:])
+            return
+        # 模型漏了几封:单拎出来再跑一趟。漏掉的一定比整批少(一封都没给的话
+        # _do_batch 会抛错),所以这条递归一定走得完
+        if miss:
+            self._work(miss)
 
     def _run(self) -> None:
         try:
@@ -865,10 +1105,19 @@ class Analyzer:
             for start in range(0, len(todo), BATCH):
                 batch = todo[start:start + BATCH]
                 try:
-                    self._do_batch(batch)
-                except Exception as exc:
-                    self.state["errors"].append(f"{type(exc).__name__}: {exc}"[:200])
-                    self._give_up(batch)
+                    self._work(batch)
+                except CallError as exc:
+                    # 用量到顶、没登录、断网:这一轮到此为止,不记任何一封的账。
+                    # 下一轮(下次收信之后、或者手点)再来;额度用完的,
+                    # 等到报错里说的恢复时刻(多留一分钟)再来
+                    self._note(exc, len(todo) - start)
+                    until = usage_reset_at(str(exc))
+                    if until:
+                        self._retry_at = until.timestamp() + 60
+                        print(f"[mailai] 额度用完,{until:%m-%d %H:%M} 之后自动接着过目",
+                              file=sys.stderr, flush=True)
+                    break
+                self._retry_at = 0.0          # 这一批成了:额度显然是够的
                 self.state["done"] = min(start + len(batch), len(todo))
                 self._emit()
             self.state["last"] = _now()
@@ -877,31 +1126,18 @@ class Analyzer:
             self._lock.release()
             self._emit()
 
-    def _do_batch(self, batch: list[dict]) -> None:
-        exe = find_claude()
-        if not exe:
-            raise RuntimeError("找不到 claude 命令")
+    def _do_batch(self, batch: list[dict]) -> list[dict]:
+        """跑一批、存下结论,返回模型漏掉没给结论的那几封。"""
         prompt = build_prompt(batch, self.facts_getter(), self.catalog_getter(),
                               local_tzname())
-        argv = [exe, "-p", "--output-format", "json",
-                "--model", self.model_getter() or "sonnet",
-                "--system-prompt", SYSTEM,
-                "--strict-mcp-config", "--restricted"]
-        p = subprocess.run(
-            argv, input=prompt, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", cwd=str(self.project_dir),
-            timeout=TIMEOUT, creationflags=_NO_WINDOW)
-        if p.returncode != 0:
-            raise RuntimeError(
-                f"claude 退出码 {p.returncode}:"
-                f"{(p.stderr or p.stdout or '').strip()[:200]}")
-        env = json.loads(p.stdout or "{}")
+        call = call_claude(prompt, self.model_getter() or "sonnet",
+                           schema=RESULT_SCHEMA, cwd=self.project_dir,
+                           timeout=batch_timeout(len(batch)))
         self.state["cost"] = round(
-            self.state.get("cost", 0.0) + float(env.get("total_cost_usd") or 0), 4)
-        if env.get("is_error"):
-            raise RuntimeError(str(env.get("result"))[:200])
+            self.state.get("cost", 0.0)
+            + float(call["env"].get("total_cost_usd") or 0), 4)
 
-        raw = env.get("result", "")
+        raw = call["raw"]
         got = parse_result(raw, len(batch), [len(links_of(m)) for m in batch],
                            [(mail_dt(m) or datetime.now()).date() for m in batch])
         if not got:
@@ -914,14 +1150,13 @@ class Analyzer:
             raise RuntimeError(
                 f"模型没给出能解析的 JSON(它吐了 {len(raw)} 字符,"
                 f"开头是「{raw.strip()[:40]}…」,全文见 data/app.log)")
-        if len(got) < len(batch):
-            # 捞回来一部分。**没捞到的那几封也要计一次失败** —— 不然它们
-            # 会一直卡在待办里,每轮重试每轮花钱
-            miss = [batch[i] for i in range(len(batch))
-                    if (i + 1) not in {x["i"] for x in got}]
-            print(f"[mailai] 这一批 {len(batch)} 封,只解析出 {len(got)} 封",
+        # 捞回来一部分的话,没捞到的那几封交还给 _work 单独再跑 ——
+        # 它们不能就这么留在待办里,每轮重试每轮花钱
+        covered = {x["i"] for x in got}
+        miss = [batch[i] for i in range(len(batch)) if (i + 1) not in covered]
+        if miss:
+            print(f"[mailai] 这一批 {len(batch)} 封,只解析出 {len(covered)} 封",
                   file=sys.stderr, flush=True)
-            self._give_up(miss)
         model = self.model_getter() or "sonnet"
         out, fresh_tags = {}, set()
         for item in got:
@@ -944,6 +1179,7 @@ class Analyzer:
                 self.on_new_tags(added)
             except Exception:
                 pass
+        return miss
 
 
 def rank_of(mid: str, tags: TagStore, flags: dict,

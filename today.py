@@ -16,6 +16,17 @@ def timestamp(value):
         return None
 
 
+def _ended(day, end, now):
+    """True when an item on `day` with clock time `end` (HH:MM, local) is already over.
+
+    No end time means we cannot tell, so it stays listed.
+    """
+    if not day or not end:
+        return False
+    when = timestamp(f'{day}T{end}')
+    return bool(when and when <= now)
+
+
 class ActionStore:
     def __init__(self, path):
         self.path = Path(path)
@@ -124,6 +135,9 @@ def build(*, canvas, messages, flags, memo_items, schedule, events, marks, now=N
         for it in schedule.get('items', []):
             if it.get('weekday') != (day.weekday() + 1) % 7:
                 continue
+            # Today's class that has already ended is no longer something to do.
+            if offset == 0 and _ended(day.isoformat(), it.get('end'), now):
+                continue
             due = f"{day.isoformat()}T{it.get('start') or '00:00'}"
             add('schedule:' + str(it['id']) + ':' + day.isoformat(),
                 ' · '.join(filter(None, [it.get('course'), it.get('title')])), 'schedule', due,
@@ -131,6 +145,9 @@ def build(*, canvas, messages, flags, memo_items, schedule, events, marks, now=N
     for it in events:
         day = it.get('date', '')
         if not day or day < now.date().isoformat():
+            continue
+        # A timed mail event (a talk, an interview) drops off once its end time has passed.
+        if _ended(day, it.get('end'), now):
             continue
         # Existing mail event layer already merges reminders and retains original sources.
         add('event:' + str(it['id']), it.get('title'), 'schedule',

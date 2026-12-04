@@ -5241,6 +5241,13 @@ function handleWindowEvent(ev) {
     return;
   }
   if (ev.kind === 'prefs') {
+    // 语言在别处改了(手机的设置页)。文案替换是单向的,只能整页重来 ——
+    // 和这里自己切语言时一样,见 #segLang 那段
+    const lang = ev.prefs && ev.prefs.lang === 'en' ? 'en' : 'zh';
+    if (state.pageLang && lang !== state.pageLang) {
+      location.reload();
+      return;
+    }
     applyPrefs(ev.prefs);
     window.dispatchEvent(new Event('today-data-changed'));
     if (!$('prefsBackdrop').hidden) syncPrefsUI();
@@ -5697,7 +5704,12 @@ function applyPrefs(prefs) {
   root.dataset.theme = theme;
   // 语言只在启动时接一次。切语言走的是「存偏好 + 刷新页面」那条路
   // (见 wirePrefs),所以这里不用管从英文切回中文
-  if (!state.i18nOn) { state.i18nOn = true; startI18n(p.lang); }
+  if (!state.i18nOn) {
+    state.i18nOn = true;
+    // 记下这一页是用哪门语言起的 —— 别处(手机)改了语言,靠它认出来要刷新
+    state.pageLang = p.lang === 'en' ? 'en' : 'zh';
+    startI18n(p.lang);
+  }
   // **有的主题自己说了算,滑块得让路。**
   // 玻璃不透明度和模糊半径是**内联**写在 :root 上的(滑块要能实时预览),
   // 内联样式压过任何 CSS 规则 —— 所以像素档想要"不透明、零模糊"这件事
@@ -6190,7 +6202,7 @@ function lazyText(id, key, after) {
 /* ── 三栏 */
 
 function setPrefsTab(tab) {
-  const ok = ['general', 'canvas', 'mail'].includes(tab) ? tab : 'general';
+  const ok = ['general', 'canvas', 'mail', 'phone'].includes(tab) ? tab : 'general';
   state.prefsTab = ok;
   document.querySelectorAll('#prefsSeg .seg-btn').forEach((b) => {
     b.classList.toggle('is-on', b.dataset.v === ok);
@@ -6203,6 +6215,153 @@ function setPrefsTab(tab) {
     refreshMailPrefs();
     loadWatching();
   }
+  if (ok === 'phone') loadPhone(true);
+}
+
+/* ── 手机版(后端见 phone.py)
+
+   这一栏是手机那个入口在桌面上的开关和钥匙:起停服务、看 Tailscale 发布
+   没有、出配对码、管已经配过的设备。配对码挂着的时候每 3 秒拉一次 ——
+   倒计时要走,手机那头配上了也要立刻看到它出现在设备列表里。 */
+let phoneTimer = 0;
+
+async function loadPhone(fresh) {
+  clearTimeout(phoneTimer);
+  try {
+    renderPhone(await apiGet('/api/phone', { fresh: fresh ? '1' : '0' }));
+  } catch (err) {
+    $('phoneServerLine').textContent = `读不到手机版的状态:${err.message}`;
+  }
+}
+
+function phoneTabOpen() {
+  return !$('prefsBackdrop').hidden && state.prefsTab === 'phone';
+}
+
+function renderPhone(d) {
+  setSwitch('swPhone', d.on);
+  const srv = d.server || {};
+  $('phoneServerLine').textContent = !d.on
+    ? '关着。打开之后才会在这台电脑上起手机服务(只听本机,不对外开端口)。'
+    : srv.running ? `手机服务在运行(本机端口 ${srv.port})`
+      : `手机服务没起来:${srv.error || '原因不明'}`;
+
+  const ts = d.tailscale || {};
+  let line;
+  if (!ts.installed) {
+    line = '这台电脑没装 Tailscale。装好登录,手机上也装 Tailscale、登同一个账号,手机就能连进来。';
+  } else if (ts.state !== 'Running') {
+    line = `Tailscale 没在运行(${ts.state || '状态未知'})。打开 Tailscale 登录一下,再点「重新检测」。`;
+  } else if (ts.serving) {
+    line = `已发布:${ts.url}`;
+  } else {
+    line = `已登录(${ts.dns || '本机'}),还没发布。打开上面的开关,再点「发布到 Tailscale」。`;
+  }
+  $('phoneTsLine').textContent = line;
+  $('btnPhoneTsGet').hidden = !!ts.installed;
+  $('btnPhonePublish').hidden = !(ts.installed && ts.state === 'Running' && !ts.serving);
+  $('btnPhonePublish').disabled = !d.on;
+  $('btnPhoneUnpublish').hidden = !ts.serving;
+
+  const p = d.pair;
+  $('phonePair').hidden = !p;
+  $('btnPhonePairCancel').hidden = !p;
+  if (p) {
+    $('phoneCode').textContent = `${p.code.slice(0, 3)} ${p.code.slice(3)}`;
+    const mins = Math.max(1, Math.ceil(p.seconds_left / 60));
+    $('phoneCodeLeft').textContent = `${mins} 分钟内有效,用一次就失效`;
+    $('phoneUrl').textContent = ts.serving
+      ? `用手机相机扫码;或者在手机浏览器里打开 ${ts.url} ,输入上面的数字`
+      : '还没发布到 Tailscale,手机暂时连不进来';
+    if (d.qr) {
+      $('phoneQr').src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(d.qr);
+      $('phoneQr').hidden = false;
+    } else {
+      $('phoneQr').hidden = true;
+    }
+  }
+  $('btnPhonePair').textContent = p ? '换一个配对码' : '生成配对码';
+  $('btnPhonePair').disabled = !srv.running;
+
+  const box = $('phoneDevs');
+  box.textContent = '';
+  const devs = d.devices || [];
+  devs.forEach((dev) => {
+    const row = el('div', 'phone-dev');
+    const main = el('div', 'phone-dev-main');
+    main.appendChild(el('div', 'phone-dev-name', dev.name));
+    main.appendChild(el('div', 'phone-dev-meta',
+      `配对于 ${String(dev.created || '').slice(0, 10)} · 最近使用 ${String(dev.last_seen || '').slice(5, 16).replace('T', ' ')}`));
+    row.appendChild(main);
+    const rm = el('button', 'btn btn-quiet', '移除');
+    rm.addEventListener('click', async () => {
+      try { renderPhone(await apiPost('/api/phone/revoke', { id: dev.id })); } catch (err) { /* 下次刷新再说 */ }
+    });
+    row.appendChild(rm);
+    box.appendChild(row);
+  });
+  if (devs.length > 1) {
+    const all = el('button', 'btn btn-quiet', '全部移除');
+    all.addEventListener('click', async () => {
+      try { renderPhone(await apiPost('/api/phone/revoke', { all: true })); } catch (err) { /* 同上 */ }
+    });
+    box.appendChild(all);
+  }
+  if (!devs.length) box.appendChild(el('p', 'pref-hint', '还没有配过对的设备。'));
+
+  if (p && phoneTabOpen()) phoneTimer = setTimeout(() => loadPhone(false), 3000);
+}
+
+function phoneOut(text, link) {
+  const out = $('phoneTsOut');
+  out.textContent = text || '';
+  if (link) {
+    out.appendChild(document.createTextNode(' '));
+    const a = el('a', null, '去 Tailscale 后台开启');
+    a.addEventListener('click', () => openExternal(link));
+    out.appendChild(a);
+  }
+  out.hidden = !text && !link;
+}
+
+function wirePhonePrefs() {
+  $('swPhone').addEventListener('click', async () => {
+    const on = $('swPhone').getAttribute('aria-checked') !== 'true';
+    setSwitch('swPhone', on);
+    try { renderPhone(await apiPost('/api/phone/toggle', { on })); } catch (err) { loadPhone(false); }
+  });
+  $('btnPhonePair').addEventListener('click', async () => {
+    try { renderPhone(await apiPost('/api/phone/pair', {})); } catch (err) { loadPhone(false); }
+  });
+  $('btnPhonePairCancel').addEventListener('click', async () => {
+    try { renderPhone(await apiPost('/api/phone/pair/cancel', {})); } catch (err) { loadPhone(false); }
+  });
+  $('btnPhoneTsRefresh').addEventListener('click', () => { phoneOut(''); loadPhone(true); });
+  $('btnPhoneTsGet').addEventListener('click', () => openExternal('https://tailscale.com/download'));
+  const run = async (btn, action, busy) => {
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = busy;
+    phoneOut('');
+    try {
+      const d = await apiPost('/api/phone/tailscale', { action });
+      renderPhone(d);
+      const r = d.result || {};
+      if (r.enable_url) {
+        phoneOut('这个 tailnet 还没开 HTTPS 证书(手机加到主屏幕要用)。开好之后回来再点一次「发布到 Tailscale」。', r.enable_url);
+      } else if (!r.ok) {
+        phoneOut(`没成功:${r.output || '没有输出'}`);
+      }
+    } catch (err) {
+      phoneOut(`没成功:${err.message}`);
+    } finally {
+      btn.textContent = label;
+      // 发布要先开服务;别在这儿把 renderPhone 设好的「关着就灰掉」冲掉
+      btn.disabled = btn.id === 'btnPhonePublish' && $('swPhone').getAttribute('aria-checked') !== 'true';
+    }
+  };
+  $('btnPhonePublish').addEventListener('click', (e) => run(e.currentTarget, 'publish', '正在发布…'));
+  $('btnPhoneUnpublish').addEventListener('click', (e) => run(e.currentTarget, 'unpublish', '正在停止…'));
 }
 
 /* 还在盯的邮件。这一栏是"标了重点就一直提醒到完成"在设置里的那一面 ——
@@ -6539,6 +6698,7 @@ function wireEvents() {
   wireWeek();
   wireMail();
   wireMailPrefs();
+  wirePhonePrefs();
   wireMemo();
   $('btnPin').addEventListener('click', async () => {
     const next = $('btnPin').getAttribute('aria-pressed') !== 'true';

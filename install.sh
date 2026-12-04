@@ -119,12 +119,13 @@ case "$PY_BIN" in
     warn "a Homebrew python3 (brew install python) is the smoother option" ;;
 esac
 
-# requests = Canvas API, flask = the local HTTP backend, pywebview = the window.
+# requests = Canvas API, flask = the local HTTP backend, pywebview = the window,
+# qrcode = the phone pairing QR code (without it settings only show the link).
 # pyobjc-* = what the native side needs on macOS:
 #   Cocoa   NSWindow / NSView / NSTimer   (native_cocoa, orb_cocoa, toast_cocoa)
 #   Quartz  CGImage compositing           (the orb and the toast bitmaps)
 #   WebKit  the WKWebView pywebview uses
-PKGS="requests flask pywebview pyobjc-core pyobjc-framework-Cocoa pyobjc-framework-Quartz pyobjc-framework-WebKit"
+PKGS="requests flask pywebview qrcode pyobjc-core pyobjc-framework-Cocoa pyobjc-framework-Quartz pyobjc-framework-WebKit"
 for pkg in $PKGS; do
   probe="$("$PY_BIN" -c "from importlib.metadata import version; print(version('$pkg'))" 2>/dev/null || true)"
   if [ -z "$probe" ]; then

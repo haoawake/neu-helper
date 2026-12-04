@@ -17,14 +17,22 @@ from __future__ import annotations
 
 import applang
 import json
+import sys
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
+from chat_bridge import usage_reset_at
+
 BRIEF_HOUR = 9          # 触发时刻(本机时区的整点)
 KEEP_DAYS = 60          # 档案保留条数
 HISTORY_IN_PROMPT = 3   # 塞进 prompt 的历史简报条数
+# 短于这么多字的不算一份简报。11-28 那份课业简报只有一句
+# "I'll run the briefing." —— 模型说完开场白就收了工,一个工具都没调。
+# 它被当成当天的简报存了下来,于是那天再也没有重新生成
+MIN_BRIEF_CHARS = 40
+SHORT_RETRIES = 2       # 太短的最多重来几次;再短也存(真没东西可说的那天别无限重跑)
 
 
 class BriefingStore:
@@ -144,6 +152,11 @@ def build_prompt(store: BriefingStore, date: str, history_n: int | None = None,
 class BriefingRunner:
     """把存档、触发、生成串起来。"""
 
+    label = "简报"
+    # 额度用完时,这个时刻(epoch 秒)之前自动触发一律不跑。手点的(force)不受限
+    _not_before = 0.0
+    _short_tries: dict | None = None     # 日期 -> 太短被打回了几次
+
     def __init__(self, store: BriefingStore, session, ensure_fresh_data,
                  hour_provider=None, prompt_builder=None, label="简报",
                  precondition=None, history_provider=None):
@@ -180,6 +193,11 @@ class BriefingRunner:
                 return {"started": False, "reason": f"{self.label}正在生成中"}
             if not force and self.store.has(date):
                 return {"started": False, "reason": "今天的简报已经有了"}
+            if not force and time.time() < self._not_before:
+                at = datetime.fromtimestamp(self._not_before)
+                return {"started": False, "reason": applang.tr(
+                    f"Claude 额度用完了,{at:%H:%M} 之后自动重试",
+                    f"Claude usage limit reached; retrying after {at:%H:%M}")}
             hour = self.hour_provider()
             if not force and datetime.now().hour < hour:
                 return {
@@ -199,12 +217,34 @@ class BriefingRunner:
         return {"started": True, "reason": ""}
 
     def on_session_done(self, session) -> None:
-        """ChatSession 跑完时回调,把正文存档。"""
+        """ChatSession 跑完时回调,把正文存档。
+
+        没存档 = 调度线程下一分钟会再试一次。所以这里决定的其实是"今天还要不要
+        再来":额度用完的等到恢复那一刻,只回了一句开场白的过一分钟重来。
+        """
         date = self.pending_date
         self.pending_date = None
+        if not date or session._cancelled.is_set():
+            return
+        if not session.succeeded:
+            until = usage_reset_at(getattr(session, "last_error", ""))
+            if until:
+                self._not_before = until.timestamp() + 60
+                print(f"[brief] {self.label}:Claude 额度用完,"
+                      f"{until:%m-%d %H:%M} 之后再生成", file=sys.stderr, flush=True)
+            return
         text = (session.last_text or "").strip()
-        if date and text and session.succeeded and not session._cancelled.is_set():
-            self.store.put(date, text, session.last_cost)
+        if not text:
+            return
+        if len(text) < MIN_BRIEF_CHARS:
+            tries = self._short_tries if self._short_tries is not None else {}
+            self._short_tries = tries
+            tries[date] = tries.get(date, 0) + 1
+            if tries[date] <= SHORT_RETRIES:
+                print(f"[brief] {self.label}只回了一句「{text[:60]}」,不算数,"
+                      f"一会儿重新生成(第 {tries[date]} 次)", file=sys.stderr, flush=True)
+                return
+        self.store.put(date, text, session.last_cost)
 
     # ------------------------------------------------------------ 调度
 

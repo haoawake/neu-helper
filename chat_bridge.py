@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 from collections import deque
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # 不加这个,Windows 上每次提问都会闪一个黑色控制台窗口
@@ -42,6 +44,48 @@ def find_claude() -> str | None:
         if cand.exists():
             return str(cand)
     return None
+
+
+# 额度用完时 CLI 回的原话(data/app.log 里抄来的):
+#   You've hit your session limit · resets 5:30pm (America/Los_Angeles)
+#   You've hit your session limit · resets 2am (America/Los_Angeles)
+# 周额度会带上日期(resets Dec 3, 5pm …)。括号里的时区就是本机时区,
+# 所以直接按本机时间解读 —— Windows 没有 tz 数据库,也犯不着为这一句去换算
+_RESET = re.compile(
+    r"resets\s+(?:(?P<mon>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>am|pm)\b", re.I)
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun",
+           "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def usage_reset_at(text: str, now: datetime | None = None) -> datetime | None:
+    """额度用完的报错里写着几点恢复,换成本机时间;不是这种报错就返回 None。
+
+    过目、简报碰到额度用完都会停下。原来停下之后靠"每一两分钟再试一次"
+    —— 额度要到傍晚才恢复的话,那就是几百次注定失败的调用。知道几点恢复,
+    就可以一直等到那个点再来。
+    """
+    m = _RESET.search(text or "")
+    if not m:
+        return None
+    now = now or datetime.now()
+    hour = int(m["h"]) % 12 + (12 if m["ap"].lower() == "pm" else 0)
+    minute = int(m["m"] or 0)
+    if hour > 23 or minute > 59:
+        return None
+    if m["mon"]:
+        mon = m["mon"].lower()
+        if mon not in _MONTHS:
+            return None
+        try:
+            at = datetime(now.year, _MONTHS.index(mon) + 1, int(m["day"]), hour, minute)
+        except ValueError:
+            return None
+        if at < now - timedelta(days=180):       # 12 月底说的 "resets Jan 2"
+            at = at.replace(year=now.year + 1)
+        return at
+    at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return at if at > now else at + timedelta(days=1)
 
 
 # 工具名 -> 界面上显示的中文,免得用户看到 mcp__canvas__canvas_upcoming 这种东西
@@ -85,6 +129,8 @@ class ChatSession:
         self.last_text = ""        # 本轮回答的完整正文,给需要落盘的调用方用
         self.last_cost = 0.0
         self.succeeded = False
+        # 这一轮没成的原因(成功时为空)。调用方要靠它认出"额度用完了、几点恢复"
+        self.last_error = ""
         self._last_error = ""      # 最近一次失败的 stderr,决定要不要重试时用
         self._pending_error = ""   # result 事件里的异常,等确定不重试了再报
         self._proc: subprocess.Popen | None = None
@@ -173,6 +219,7 @@ class ChatSession:
         self.last_cost = 0.0
         self._pending_error = ""
         self.succeeded = False
+        self.last_error = ""
         resumed = self.session_id is not None
         try:
             ok = self._stream(message)
@@ -197,7 +244,13 @@ class ChatSession:
                 # 已经输出部分正文也要报错，不能把截断的回答当成成功。
                 self._put({"kind": "error", "text": self._pending_error})
             self.succeeded = ok and not self._pending_error
+            if not self.succeeded:
+                # 两处都要带上:额度用完那句话在 result 事件里(_pending_error),
+                # 退出码非零时 _last_error 只剩 stderr,常常是空的
+                self.last_error = " ".join(
+                    x for x in (self._pending_error, self._last_error) if x)
         except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
             self._put({"kind": "error", "text": f"{type(exc).__name__}: {exc}"})
         finally:
             if self.on_done:
@@ -341,9 +394,14 @@ class ChatSession:
             if isinstance(cost, (int, float)):
                 self.total_cost += cost
                 self.last_cost = cost
-            if ev.get("subtype") != "success":
+            # is_error 也要认:CLI 的 subtype 只管"这一轮怎么收的尾",API 那边的
+            # 失败(额度用完之类)可以是 subtype=success + is_error=true,
+            # 真正的说法在 result 里("You've hit your session limit…")。mailai 那边
+            # 一直是按 is_error 判的,这里原来漏了
+            if ev.get("subtype") != "success" or ev.get("is_error"):
                 # 先攒着别报:下面可能还要重试一次(会话过期是最常见的失败),
                 # 重试成功的话用户不该看到一条莫名的报错
-                self._pending_error = f'本次回答异常结束:{ev.get("subtype")}'
+                why = str(ev.get("result") or "").strip()[:300] if ev.get("is_error") else ""
+                self._pending_error = f'本次回答异常结束:{why or ev.get("subtype")}'
             self._put({"kind": "cost", "session_cost": round(self.total_cost, 4)})
         return False

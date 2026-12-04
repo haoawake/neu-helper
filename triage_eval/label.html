@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>邮件标注</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f6f5f2; --card: #fcfcfb; --ink: #0b0b0b; --ink2: #52514e; --muted: #8a8984;
+    --line: #e2e1dc; --accent: #2a78d6; --accent-ink: #ffffff; --soft: #eaf2fd;
+    --warn: #b4441f; --ok: #0b7a0b;
+    --l3: #d03b3b; --l2: #c98500; --l1: #52514e; --l0: #8a8984;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: #121211; --card: #1a1a19; --ink: #f0efec; --ink2: #c3c2b7; --muted: #8f8e86;
+      --line: #33332f; --accent: #3987e5; --accent-ink: #ffffff; --soft: #1d2a3a;
+      --warn: #e66767; --ok: #4fbf4f;
+      --l3: #e66767; --l2: #f0b429; --l1: #c3c2b7; --l0: #8f8e86;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--card);
+           border-bottom: 1px solid var(--line); padding: 10px 16px;
+           display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; }
+  .grow { flex: 1; }
+  .bar { width: 180px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .small { font-size: 12px; color: var(--ink2); }
+  button { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line);
+           border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px;
+         padding: 16px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .meta { display: grid; grid-template-columns: 56px 1fr; gap: 2px 8px; font-size: 13px; }
+  .meta b { color: var(--ink2); font-weight: 500; }
+  .subject { font-size: 16px; font-weight: 600; margin: 10px 0 8px; overflow-wrap: anywhere; }
+  .body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; }
+  .cut { margin-top: 8px; font-size: 12px; color: var(--muted); border-top: 1px dashed var(--line); padding-top: 6px; }
+  .links { margin: 10px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--ink2); }
+  .links li { overflow-wrap: anywhere; }
+  .profile { font-size: 12.5px; color: var(--ink2); margin-bottom: 12px; }
+  .profile summary { cursor: pointer; color: var(--ink); }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px;
+         background: var(--soft); color: var(--accent); margin-left: 6px; }
+  h2 { font-size: 13px; margin: 0 0 8px; color: var(--ink2); font-weight: 600; }
+  section + section { margin-top: 16px; }
+  .levels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .lv { text-align: left; padding: 8px 10px; }
+  .lv .n { font-weight: 700; font-size: 15px; }
+  .lv .d { font-size: 11.5px; color: var(--ink2); }
+  .lv.on { border-width: 2px; padding: 7px 9px; }
+  .lv[data-v="3"].on { border-color: var(--l3); } .lv[data-v="2"].on { border-color: var(--l2); }
+  .lv[data-v="1"].on { border-color: var(--l1); } .lv[data-v="0"].on { border-color: var(--l0); }
+  .lv[data-v="3"] .n { color: var(--l3); } .lv[data-v="2"] .n { color: var(--l2); }
+  .cats { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 6px; }
+  .cat { text-align: left; padding: 5px 8px; font-size: 13px; }
+  .cat kbd { font: 11px ui-monospace, monospace; color: var(--muted); margin-right: 4px; }
+  .cat .en { font-size: 11px; color: var(--muted); display: block; }
+  .cat.on { background: var(--soft); border-color: var(--accent); }
+  .ev { display: grid; grid-template-columns: 130px 86px 86px 92px 82px 1fr 28px; gap: 6px;
+        align-items: center; margin-bottom: 6px; }
+  @media (max-width: 1100px) { .ev { grid-template-columns: 1fr 1fr 1fr; } }
+  input, select, textarea { font: inherit; color: var(--ink); background: var(--bg);
+        border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; min-width: 0; width: 100%; }
+  textarea { min-height: 52px; resize: vertical; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; }
+  .msg { font-size: 13px; }
+  .msg.err { color: var(--warn); } .msg.ok { color: var(--ok); }
+  .others { font-size: 12.5px; }
+  .others div { padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 6px; }
+  .hint { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">邮件标注</h1>
+  <span class="small" id="pos"></span>
+  <div class="bar" title="进度"><i id="prog" style="width:0"></i></div>
+  <span class="small" id="count"></span>
+  <span class="grow"></span>
+  <button id="prev" title="←">← 上一封</button>
+  <button id="next" title="→">下一封 →</button>
+  <button id="todo" title="跳到下一封还没标的">下一封未标</button>
+</header>
+<main>
+  <div>
+    <details class="profile card" id="profileBox">
+      <summary>这封信的主人:<b id="owner"></b> —— 按<b>主人</b>的情况判断重要程度</summary>
+      <ul id="profile"></ul>
+    </details>
+    <div class="card" id="mail">
+      <div class="meta">
+        <b>发件人</b><span id="from"></span>
+        <b>时间</b><span id="when"></span>
+      </div>
+      <div class="subject" id="subject"></div>
+      <div class="body" id="body"></div>
+      <div class="cut" id="cut" hidden>正文到这里为止 —— 模型也只看到这么多,照这一段判断。</div>
+      <ol class="links" id="links"></ol>
+    </div>
+  </div>
+  <div class="card">
+    <section id="othersBox" hidden>
+      <h2 id="othersTitle">两位标注人的结论(裁决:选一个,或者改出你认为对的)</h2>
+      <div class="others" id="others"></div>
+    </section>
+    <section>
+      <h2>重要程度 <span class="small">键盘 0–3</span></h2>
+      <div class="levels" id="levels"></div>
+    </section>
+    <section>
+      <h2>类别(选一个最主要的) <span class="small">键盘按字母</span></h2>
+      <div class="cats" id="cats"></div>
+    </section>
+    <section>
+      <h2>日程 <span class="small">只记跟主人有关、要到场或要动手的;没有就留空</span></h2>
+      <div id="events"></div>
+      <button id="addEv">+ 加一条日程</button>
+      <div class="hint">时间照信里写的抄,<b>不要换算</b>;信里写了时区就选上(ET、PT…),没写就留空。只知道哪天就不填时刻。</div>
+    </section>
+    <section>
+      <h2>备注(可选)</h2>
+      <textarea id="note" placeholder="拿不准的地方写一句,裁决时有用"></textarea>
+    </section>
+    <div class="actions">
+      <button class="primary" id="save">保存并下一封 <span class="small" style="color:inherit">Enter</span></button>
+      <button id="skip">无法判断,跳过</button>
+      <span class="msg" id="msg"></span>
+    </div>
+  </div>
+</main>
+<script>
+const KEYS = "qwertyuiopasdfghj";
+let META = null, idx = 0, cur = null, state = null, opened = 0;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"},
+                                      body: JSON.stringify(body)} : {});
+  const d = await r.json().catch(() => ({ok: false, error: "服务器没有回应"}));
+  if (!r.ok && d.ok !== false) d.ok = false;
+  return d;
+}
+
+function say(text, kind) { const m = $("msg"); m.textContent = text || ""; m.className = "msg " + (kind || ""); }
+
+function renderStatic() {
+  $("title").textContent = META.mode === "adjudicate" ? "裁决分歧" : `邮件标注 · ${META.annotator}`;
+  $("levels").innerHTML = META.levels.map((l) =>
+    `<button class="lv" data-v="${l.v}" title="${esc(l.en)}"><div class="n">${l.v} ${esc(l.name)}</div>
+     <div class="d">${esc(l.def)}</div></button>`).join("");
+  $("cats").innerHTML = META.categories.map((c, i) =>
+    `<button class="cat" data-t="${esc(c.tag)}" title="${esc(c.def)}"><kbd>${KEYS[i] || ""}</kbd>${esc(c.tag)}
+     <span class="en">${esc(c.en)}</span></button>`).join("");
+  document.querySelectorAll(".lv").forEach((b) => b.onclick = () => setLevel(+b.dataset.v));
+  document.querySelectorAll(".cat").forEach((b) => b.onclick = () => setCat(b.dataset.t));
+}
+
+function progress() {
+  const done = new Set(META.done), q = META.queue;
+  const sh = META.shared.filter((i) => done.has(i)).length;
+  $("count").textContent = `已标 ${done.size}/${q.length}` + (META.shared.length ? ` · 共享 ${sh}/${META.shared.length}` : "");
+  $("prog").style.width = (q.length ? 100 * done.size / q.length : 0) + "%";
+  $("pos").textContent = q.length ? `第 ${idx + 1} 封` : "队列是空的";
+}
+
+function setLevel(v) { state.level = v; document.querySelectorAll(".lv").forEach((b) => b.classList.toggle("on", +b.dataset.v === v)); }
+function setCat(t) { state.category = t; document.querySelectorAll(".cat").forEach((b) => b.classList.toggle("on", b.dataset.t === t)); }
+
+function evRow(ev) {
+  const tz = META.tz.map((z) => `<option value="${esc(z)}" ${z === (ev.tz || "") ? "selected" : ""}>${z || "没写时区"}</option>`).join("");
+  const extra = ev.tz && !META.tz.includes(ev.tz) ? `<option selected>${esc(ev.tz)}</option>` : "";
+  const kinds = [["due", "截止"], ["meet", "到场"], ["other", "其他"]].map(([k, n]) =>
+    `<option value="${k}" ${k === (ev.kind || "other") ? "selected" : ""}>${n}</option>`).join("");
+  const div = document.createElement("div");
+  div.className = "ev";
+  div.innerHTML = `<input type="date" value="${esc(ev.date)}" aria-label="日期">
+    <input type="time" value="${esc(ev.start)}" aria-label="开始">
+    <input type="time" value="${esc(ev.end)}" aria-label="结束">
+    <select aria-label="时区">${tz}${extra}</select>
+    <select aria-label="类型">${kinds}</select>
+    <input type="text" value="${esc(ev.title)}" placeholder="什么事" aria-label="标题">
+    <button title="删掉这条" aria-label="删除">×</button>`;
+  div.querySelector("button").onclick = () => div.remove();
+  $("events").appendChild(div);
+}
+
+function readEvents() {
+  return [...document.querySelectorAll(".ev")].map((r) => {
+    const [d, s, e, tz, kind, title] = r.querySelectorAll("input, select");
+    return {date: d.value, start: s.value, end: e.value, tz: tz.value, kind: kind.value, title: title.value};
+  });
+}
+
+function fill(label) {
+  state = {level: null, category: null};
+  document.querySelectorAll(".lv, .cat").forEach((b) => b.classList.remove("on"));
+  $("events").innerHTML = "";
+  $("note").value = "";
+  if (!label || label.skip) return;
+  setLevel(label.level);
+  setCat(label.category);
+  (label.events || []).forEach(evRow);
+  $("note").value = label.note || "";
+}
+
+function describe(l) {
+  if (l.skip) return `跳过:${esc(l.skip)}`;
+  const ev = (l.events || []).map((e) => `${e.date} ${e.start || "全天"}${e.tz ? " " + e.tz : ""} ${esc(e.title)}`).join(";");
+  return `<b>${l.level}</b> · ${esc(l.category)}${ev ? " · 日程:" + ev : " · 无日程"}${l.note ? " · 备注:" + esc(l.note) : ""}`;
+}
+
+async function load(i) {
+  if (!META.queue.length) { progress(); say("队列里没有信。先跑 sample,或者换 --queue。"); return; }
+  idx = Math.max(0, Math.min(i, META.queue.length - 1));
+  const d = await api("/api/item/" + encodeURIComponent(META.queue[idx]));
+  if (!d.ok) { say(d.error, "err"); return; }
+  cur = d; opened = performance.now();
+  const e = d.email;
+  $("owner").textContent = e.owner;
+  $("profile").innerHTML = (d.profile.length ? d.profile : [{k: "", v: "(这个人没填)"}])
+    .map((f) => `<li>${f.k ? esc(f.k) + ":" : ""}${esc(f.v)}</li>`).join("");
+  $("from").textContent = e.from;
+  $("when").innerHTML = esc(e.when) + (e.shared ? '<span class="tag">两人都标</span>' : "");
+  $("subject").textContent = e.subject;
+  $("body").textContent = e.body || "(没有正文)";
+  $("cut").hidden = !e.body_cut;
+  $("links").innerHTML = e.links.map((l) => `<li>${esc(l.text)} <span class="small">${esc(l.url)}</span></li>`).join("")
+    + (e.n_links > e.links.length ? `<li class="small">…还有 ${e.n_links - e.links.length} 条链接(模型看不到)</li>` : "");
+  // 复核模式:自己还没标的,表单先填上模型标注员的结论(备注不抄,摆在上面那格里)
+  const seed = !d.label && d.prefill ? d.prefill : null;
+  cur.prefilled = !!seed;
+  const shown = seed ? [seed] : d.others;
+  $("othersTitle").textContent = seed
+    ? `${seed.annotator} 的标注(模型给的,已经预填进下面 —— 核对、改完再存)`
+    : "两位标注人的结论(裁决:选一个,或者改出你认为对的)";
+  $("othersBox").hidden = !shown.length;
+  $("others").innerHTML = shown.map((o) => `<div><b>${esc(o.annotator)}</b>:${describe(o.label)}</div>`).join("");
+  fill(seed ? {...seed.label, note: ""} : (d.label || (d.others[0] && d.others[0].label)));
+  say(d.label ? "已标过 —— 改了再保存会覆盖" + (d.label.prefill ? `(复核自 ${d.label.prefill})` : "")
+      : seed ? `预填的是 ${seed.annotator} 的结论,不是你的 —— 不同意就改` : "");
+  progress();
+  window.scrollTo(0, 0);
+}
+
+function nextTodo(from) {
+  const done = new Set(META.done), q = META.queue;
+  for (let k = 1; k <= q.length; k++) { const j = (from + k) % q.length; if (!done.has(q[j])) return j; }
+  return -1;
+}
+
+async function save(skip) {
+  const body = {id: META.queue[idx], level: state.level, category: state.category,
+                events: readEvents(), note: $("note").value,
+                secs: (performance.now() - opened) / 1000, prefilled: !!(cur && cur.prefilled)};
+  if (skip) {
+    const why = prompt("为什么判断不了?(比如:没有正文 / 看不懂这种语言)", "没有正文");
+    if (why === null) return;
+    body.skip = why || "skip";
+  }
+  const d = await api("/api/label", body);
+  if (!d.ok) { say(d.error, "err"); return; }
+  if (!META.done.includes(body.id)) META.done.push(body.id);
+  const j = nextTodo(idx);
+  if (j < 0) { progress(); say("全部标完了 🎉", "ok"); return; }
+  load(j);
+}
+
+document.addEventListener("keydown", (ev) => {
+  const t = ev.target.tagName;
+  const typing = t === "INPUT" || t === "TEXTAREA" || t === "SELECT";
+  if (ev.key === "Enter" && (ev.ctrlKey || !typing)) { ev.preventDefault(); save(false); return; }
+  if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if ("0123".includes(ev.key) && ev.key.length === 1) { setLevel(+ev.key); return; }
+  const k = KEYS.indexOf(ev.key.toLowerCase());
+  if (k >= 0 && k < META.categories.length) { setCat(META.categories[k].tag); return; }
+  if (ev.key === "ArrowLeft") load(idx - 1);
+  if (ev.key === "ArrowRight") load(idx + 1);
+});
+
+$("prev").onclick = () => load(idx - 1);
+$("next").onclick = () => load(idx + 1);
+$("todo").onclick = () => { const j = nextTodo(idx); if (j >= 0) load(j); else say("没有没标的了", "ok"); };
+$("addEv").onclick = () => evRow({kind: "other"});
+$("save").onclick = () => save(false);
+$("skip").onclick = () => save(true);
+
+(async () => {
+  META = await api("/api/meta");
+  renderStatic();
+  const first = META.queue.findIndex((i) => !META.done.includes(i));
+  load(first >= 0 ? first : 0);
+})();
+</script>
+</body>
+</html>

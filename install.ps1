@@ -104,8 +104,9 @@ $ver = Native $py @("-c", "import sys;print('.'.join(map(str,sys.version_info[:3
 if ($ver.Code -ne 0) { Fail "cannot run $py"; exit 1 }
 Ok "python $($ver.Out) at $py"
 
-# requests = Canvas API, flask = the local HTTP backend, pywebview = the window.
-foreach ($pkg in @("requests", "flask", "pywebview")) {
+# requests = Canvas API, flask = the local HTTP backend, pywebview = the window,
+# qrcode = the phone pairing QR code (without it settings only show the link).
+foreach ($pkg in @("requests", "flask", "pywebview", "qrcode")) {
     $probe = Native $py @("-c", "from importlib.metadata import version; print(version('$pkg'))")
     if ($probe.Code -ne 0) {
         Warn "$pkg is missing; installing it"

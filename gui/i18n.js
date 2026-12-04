@@ -155,6 +155,20 @@ function startI18n(lang) {
 /* ── 插值文案。精确表查不到时按顺序试这些 ── */
 
 const RULES = [
+  /* 设置 → 手机 */
+  [/^手机服务在运行\(本机端口 (\d+)\)$/, 'Phone service running (local port $1)'],
+  [/^手机服务没起来:([\s\S]*)$/, 'Phone service did not start: $1'],
+  [/^Tailscale 没在运行\((.*)\)。打开 Tailscale 登录一下,再点「重新检测」。$/,
+   'Tailscale is not running ($1). Open Tailscale, sign in, then press Check again.'],
+  [/^已发布:(.*)$/, 'Published: $1'],
+  [/^已登录\((.*)\),还没发布。打开上面的开关,再点「发布到 Tailscale」。$/,
+   'Signed in ($1), not published yet. Turn on the switch above, then press Publish on Tailscale.'],
+  [/^(\d+) 分钟内有效,用一次就失效$/, 'Valid for $1 min, single use'],
+  [/^用手机相机扫码;或者在手机浏览器里打开 (\S+) ,输入上面的数字$/,
+   'Scan it with the phone camera, or open $1 in the phone browser and type the digits above'],
+  [/^配对于 (\S*) · 最近使用 (.*)$/, 'Paired $1 · last used $2'],
+  [/^没成功:([\s\S]*)$/, 'Failed: $1'],
+  [/^读不到手机版的状态:(.*)$/, 'Could not read the phone status: $1'],
   [/^还剩 (\d+) 天$/, '$1 d left'],
   [/^(\d+) 天$/, '$1 d'],
   [/^(\d+) 小时$/, '$1 h'],
@@ -1070,4 +1084,40 @@ const EN = {
   /* 悬浮球那条备忘录浮窗自己的标题条 */
   '拖动移动窗口': 'Drag to move the window',
   '收起': 'Close',
+
+  /* 设置 → 手机 */
+  '手机': 'Phone',
+  '手机版': 'Phone app',
+  '在手机上看今日清单、日程、成绩和邮件,也能和 Claude 对话。数据都从这台电脑来,手机经 Tailscale 连进来,所以电脑要开着。手机上以查看和对话为主,只有切换语言和重新生成简报会改到电脑。':
+    'See your Today list, schedule, grades and mail on your phone, and chat with '
+    + 'Claude. Everything comes from this computer and the phone connects through '
+    + 'Tailscale, so the computer has to be on. The phone is mainly for viewing and '
+    + 'chatting; only switching the language and regenerating a briefing change '
+    + 'anything on the computer.',
+  '允许手机访问': 'Allow phone access',
+  '关着。打开之后才会在这台电脑上起手机服务(只听本机,不对外开端口)。':
+    'Off. Turning it on starts the phone service on this computer (local only, '
+    + 'no port opened to the network).',
+  '正在检测…': 'Checking...',
+  '发布到 Tailscale': 'Publish on Tailscale',
+  '停止发布': 'Stop publishing',
+  '下载 Tailscale': 'Download Tailscale',
+  '重新检测': 'Check again',
+  '正在发布…': 'Publishing...',
+  '正在停止…': 'Stopping...',
+  '这台电脑没装 Tailscale。装好登录,手机上也装 Tailscale、登同一个账号,手机就能连进来。':
+    'Tailscale is not installed on this computer. Install it and sign in, then '
+    + 'install Tailscale on your phone with the same account.',
+  '这个 tailnet 还没开 HTTPS 证书(手机加到主屏幕要用)。开好之后回来再点一次「发布到 Tailscale」。':
+    'HTTPS certificates are not enabled for this tailnet yet (the phone needs them '
+    + 'to add the app to the Home Screen). Enable them, then press Publish again.',
+  '去 Tailscale 后台开启': 'Enable it in the Tailscale admin console',
+  '配对': 'Pairing',
+  '配对二维码': 'Pairing QR code',
+  '生成配对码': 'New pairing code',
+  '换一个配对码': 'Another code',
+  '还没发布到 Tailscale,手机暂时连不进来':
+    'Not published on Tailscale yet, so the phone cannot connect',
+  '全部移除': 'Remove all',
+  '还没有配过对的设备。': 'No paired devices yet.',
 };

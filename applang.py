@@ -47,7 +47,7 @@ def tr(zh: str, en: str) -> str:
     return en if LANG == "en" else zh
 
 
-def reply_note() -> str:
+def reply_note(lang: str | None = None) -> str:
     """追加在用户消息末尾的语言要求。
 
     **放在最后而不是最前。** CLAUDE.md 里那句「全程用中文回答」是写死在项目
@@ -56,8 +56,11 @@ def reply_note() -> str:
 
     中文这一档也照样明写。CLAUDE.md 里虽然有,但不是每个人的都有 ——
     这个文件是各人自己填的(仓库里放的是 CLAUDE.example.md)。
+
+    `lang` 给手机版用:手机发消息时带上它那边的语言。两边的语言是同步的,
+    但手机刚切完、电脑还没应用的那一刻可能不一样,这时以手机为准。不给就按全局的。
     """
-    if LANG == "en":
+    if (lang if lang in ("zh", "en") else LANG) == "en":
         return ("\n\n---\n**Answer in English.** This overrides any language "
                 "instruction given earlier (including CLAUDE.md) — the user has "
                 "set the app language to English.")

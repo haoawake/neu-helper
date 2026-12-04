@@ -327,6 +327,10 @@ def main() -> int:
     server.backend.start_schedule_watch()
     log("课表保鲜已启动")
 
+    # Canvas:每 15 分钟重拉一次待办和公告,有新作业 / 新公告就弹窗
+    server.backend.start_canvas_watch()
+    log("Canvas 定时刷新已启动")
+
     # 邮箱:3 分钟一轮拉收件箱 + 每天一次邮件简报(和课业那份完全分开)
     server.backend.mail_fetcher.start_scheduler(
         lambda: bool(server.read_prefs().get("mailOn", True)))
@@ -338,6 +342,12 @@ def main() -> int:
 
     # 检查更新。开机等一会儿再查 —— 启动那几秒要留给窗口和仪表盘
     server.backend.start_update_watch()
+
+    # 手机版:设置里开着才起(只听 127.0.0.1,手机经 Tailscale 进来)
+    if server.start_phone():
+        log(f"手机服务已启动,端口 {server.phone_server.port}")
+    elif server.phone_server.error:
+        log("手机服务没起来:" + server.phone_server.error)
 
     threading.Thread(target=setup_orb, daemon=True).start()
 

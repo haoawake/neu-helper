@@ -588,6 +588,7 @@
         <button class="seg-btn" data-v="mail" role="tab">
           邮箱<span class="page-badge" id="prefsMailBadge" hidden></span>
         </button>
+        <button class="seg-btn" data-v="phone" role="tab">手机</button>
       </div>
       <button class="icon-btn" id="btnClosePrefs" title="关闭">
         <span aria-hidden="true">✕</span><span class="sr">关闭</span>
@@ -868,6 +869,51 @@
               <option value="opus">opus(最准)</option>
             </select>
           </div>
+        </section>
+      </div>
+
+      <!-- ════════ 手机:在手机上看、和 Claude 对话(见 phone.py) ════════ -->
+      <div class="prefs-tab" data-tab="phone" hidden>
+
+        <section class="pref-group">
+          <h4>手机版</h4>
+          <p class="pref-hint">在手机上看今日清单、日程、成绩和邮件,也能和 Claude 对话。数据都从这台电脑来,手机经 Tailscale 连进来,所以电脑要开着。手机上以查看和对话为主,只有切换语言和重新生成简报会改到电脑。</p>
+          <div class="pref-row">
+            <label class="pref-label" for="swPhone">允许手机访问</label>
+            <button class="switch" id="swPhone" role="switch" aria-checked="false">
+              <span class="switch-dot"></span>
+            </button>
+          </div>
+          <p class="pref-hint" id="phoneServerLine"></p>
+        </section>
+
+        <section class="pref-group">
+          <h4>Tailscale</h4>
+          <p class="pref-hint" id="phoneTsLine">正在检测…</p>
+          <div class="pref-row pref-row-btns">
+            <button class="btn btn-quiet" id="btnPhonePublish" hidden>发布到 Tailscale</button>
+            <button class="btn btn-quiet" id="btnPhoneUnpublish" hidden>停止发布</button>
+            <button class="btn btn-quiet" id="btnPhoneTsGet" hidden>下载 Tailscale</button>
+            <button class="btn btn-quiet" id="btnPhoneTsRefresh">重新检测</button>
+          </div>
+          <p class="pref-hint phone-ts-out" id="phoneTsOut" hidden></p>
+        </section>
+
+        <section class="pref-group">
+          <h4>配对</h4>
+          <div class="phone-pair" id="phonePair" hidden>
+            <img class="phone-qr" id="phoneQr" alt="配对二维码" hidden>
+            <div class="phone-pair-text">
+              <div class="phone-code" id="phoneCode"></div>
+              <p class="pref-hint" id="phoneCodeLeft"></p>
+              <p class="pref-hint phone-url" id="phoneUrl"></p>
+            </div>
+          </div>
+          <div class="pref-row pref-row-btns">
+            <button class="btn btn-quiet" id="btnPhonePair">生成配对码</button>
+            <button class="btn btn-quiet" id="btnPhonePairCancel" hidden>取消</button>
+          </div>
+          <div class="phone-devs" id="phoneDevs"></div>
         </section>
       </div>
 

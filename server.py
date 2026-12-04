@@ -27,6 +27,7 @@ import traceback
 import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
@@ -63,6 +64,7 @@ import timetable as tt
 import translate
 import applang
 import orb_render
+import phone
 import toast as toastmod
 import toast_render
 
@@ -176,6 +178,14 @@ class Backend:
         self.chats = ChatStore(HERE / "data" / "chats.json")
         self.chat = ChatSession(HERE, channel="chat",
                                 on_done=lambda s: self._chat_done(s))
+        # 手机那条对话。单独一份存档、单独一条通道:桌面的存档只有一个
+        # "当前对话"指针,两头共用的话,手机上点「新对话」会把桌面正在
+        # 聊的那段换掉。事件也不走桌面那条 SSE —— 见 phone.Hub
+        self.phone_chats = ChatStore(HERE / "data" / "phone_chats.json")
+        self.phone_chat = ChatSession(HERE, channel="phone",
+                                      on_done=lambda s: self._phone_chat_done(s))
+        # 配过对的手机(只存口令的哈希)
+        self.phone_devices = phone.DeviceStore(HERE / "data" / "phone_devices.json")
         self.dismissed = DismissStore(HERE / "data" / "dismissed.json")
         self.memos = memos.MemoStore(HERE / "data" / "memos.json")
         # 作业说明的中文译文。只在点「翻译」时调模型,按原文哈希缓存
@@ -776,7 +786,8 @@ class Backend:
                       tag: str = "", min_level: int = 0,
                       sort: str = "date_desc", box: str = "in",
                       person: str = "",
-                      star_only: bool = False) -> tuple[list[dict], int]:
+                      star_only: bool = False,
+                      query: str = "") -> tuple[list[dict], int]:
         """筛完排完再切页。返回 (这一页, 筛选后总数)。
 
         切页放在最后一步:要是先切再排,"按重要程度排"就只在这 50 封里排,
@@ -795,6 +806,20 @@ class Backend:
             msgs = [m for m in msgs if (m["rank"] or {}).get("level", 1) >= min_level]
         if star_only:
             msgs = [m for m in msgs if self.pinned(m)]
+        if query:
+            # 和桌面搜索框同一个口径(见 app.js mailHits):发件人 / 主题 / 摘要
+            # (没过目的拿正文开头顶上)/ 标签 / 级别 / 分组,空格分开的词都要出现。
+            # 桌面那边在前端过滤整份索引;手机隔着网络,在这里筛
+            terms = query.lower().split()
+
+            def hay(m: dict) -> str:
+                r = m.get("rank") or {}
+                return " ".join([m.get("from") or "", m.get("subject") or "",
+                                 (r.get("summary") or m.get("snippet") or "")[:180],
+                                 " ".join(r.get("tags") or []), r.get("label") or "",
+                                 m.get("person") or ""]).lower()
+
+            msgs = [m for m in msgs if all(t in hay(m) for t in terms)]
         if sort == "date_asc":
             # 盯着的照样置顶;-pinned 配升序 = 1 在前
             msgs.sort(key=lambda m: (-self.pinned(m), m.get("ts") or ""))
@@ -1055,6 +1080,42 @@ class Backend:
                 time.sleep(60)
         threading.Thread(target=loop, daemon=True, name="updatewatch").start()
 
+    CANVAS_EVERY = 15 * 60
+
+    def start_canvas_watch(self) -> None:
+        """后台每 15 分钟重拉一次 Canvas(待办、成绩、公告)。
+
+        原来仪表盘只在几个时刻重建:开机、每天简报前、手动刷新、划掉一条待办。
+        老师中午发的作业要到第二天 9 点(或者自己点刷新、重开应用)才会出现。
+        重建完那一步会顺手比对、有新作业 / 新公告就弹一条(notify_canvas),
+        所以只要定时重建,提醒自然就跟上了。Canvas 这边是只读的几个 GET,
+        十五分钟一轮不会碰到限流。
+
+        每分钟看一次钟,而不是一口气睡 15 分钟:电脑睡着的时候 sleep 不算数,
+        醒过来要尽快补一次,不能再干等一整轮。
+        """
+        def loop():
+            last = time.time()               # 开机那次由首屏 / 简报负责
+            while True:
+                time.sleep(60)
+                if time.time() - last < self.CANVAS_EVERY:
+                    continue
+                last = time.time()
+                # 和「刷新」按钮用同一把锁:那边正在拉,这一轮就让给它
+                if not self._today_refresh_lock.acquire(blocking=False):
+                    continue
+                try:
+                    d = self.dashboard(force=True)
+                    if d.get("error"):
+                        print(f"[canvas] 定时刷新没成:{d.get('message')}",
+                              file=sys.stderr, flush=True)
+                except Exception as exc:     # noqa: BLE001
+                    print(f"[canvas] 定时刷新出错:{type(exc).__name__}: {exc}",
+                          file=sys.stderr, flush=True)
+                finally:
+                    self._today_refresh_lock.release()
+        threading.Thread(target=loop, daemon=True, name="canvas-watch").start()
+
     def notify(self, title: str, body: str, go: str = "",
                force: bool = False) -> bool:
         """右下角弹一条。设置里关掉就什么都不做。
@@ -1209,6 +1270,40 @@ class Backend:
         cid = self.chats.active_id()
         self.chats.add(cid, "assistant", session.last_text, session.last_cost)
         self.chats.set_session(cid, session.session_id)
+
+    def _phone_chat_done(self, session) -> None:
+        """手机那条对话的一轮结束。和 _chat_done 一样,只是落进手机的存档。"""
+        if session._cancelled.is_set():
+            return
+        cid = self.phone_chats.active_id()
+        self.phone_chats.add(cid, "assistant", session.last_text, session.last_cost)
+        self.phone_chats.set_session(cid, session.session_id)
+
+    def canvas_snapshot(self) -> dict:
+        """最近一次的仪表盘数据,不触发网络。刚启动还没拉过时是上次落盘的那份。"""
+        return self._cache or self._today_canvas or {}
+
+    def missing_assignments(self) -> list[dict]:
+        """过了截止还没交的作业(最近 30 天),缓存 5 分钟。拿不到就当没有 ——
+        这是在待办之外补的一层,失败了不该让整页 DDL 出错。"""
+        hit = getattr(self, "_missing_cache", None)
+        if hit and time.time() - hit[0] < 300:
+            return hit[1]
+        try:
+            courses = self.canvas_snapshot().get("courses") or []
+            ids = {c["id"] for c in courses} or None
+            short = {c["id"]: c.get("short") or c.get("code") for c in courses}
+            rows = self.client().missing(ids)
+            dismissed = self.dismissed.keys()
+            for r in rows:
+                r["course_short"] = short.get(r["course_id"], "—")
+                r["dismissed"] = r["key"] in dismissed
+        except Exception as exc:                       # noqa: BLE001
+            print(f"[missing] 没拿到缺交作业:{type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+            rows = []
+        self._missing_cache = (time.time(), rows)
+        return rows
 
     def open_chat(self, cid: str) -> bool:
         """切到某段历史对话:把 CLI 的 session_id 也换过去。"""
@@ -2189,6 +2284,9 @@ DEFAULT_PREFS = {
     "schedMail": True,       # 邮件里抽出来的日程也画进格子
     # ── 作业翻译(只在中文界面出现那个按钮)
     "transModel": "haiku",   # 点了就等着看的交互,默认用快的那个
+    # ── 手机版(见 phone.py)。默认关:不开就不起那个服务
+    "phoneOn": False,
+    "phonePort": phone.DEFAULT_PORT,
 }
 PREF_KEYS = set(DEFAULT_PREFS)
 
@@ -2484,6 +2582,35 @@ def api_prefs_get():
 @app.post("/api/prefs")
 def api_prefs_set():
     d = write_prefs(request.get_json(silent=True) or {})
+    apply_prefs(d)
+    return jsonify({"ok": True, "prefs": d})
+
+
+def set_lang_from_phone(lang: str) -> dict:
+    """手机上切语言:和桌面上切是同一件事 —— 写进偏好、拨 applang、换托盘文案,
+    再推一条 prefs 事件,桌面页面收到后会自己刷新成新语言。"""
+    d = write_prefs({"lang": "en" if lang == "en" else "zh"})
+    apply_prefs(d)
+    return d
+
+
+def regen_brief_from_phone(kind: str) -> dict:
+    """手机上点「用当前语言重新生成」。
+
+    放后台线程:trigger 在开跑之前要先刷新数据,邮件简报还要等过目跑完
+    (最多四分钟),不能让手机的请求一直挂着。
+    """
+    runner = backend.mail_briefings if kind == "mail" else backend.briefings
+    if runner.session.is_busy():
+        return {"started": False, "reason": "busy"}
+    backend.mark_hot()
+    threading.Thread(target=lambda: runner.trigger(force=True), daemon=True,
+                     name="phone-brief").start()
+    return {"started": True}
+
+
+def apply_prefs(d: dict) -> None:
+    """偏好落盘之后要立刻生效的那些。桌面的设置面板和手机切语言都走这里。"""
     # 悬浮球的外观/大小、整窗透明度都归设置管,改完立刻生效
     # 球和右下角那个弹窗都是自绘的,读不到 CSS —— 主题得单独告诉它们一声
     theme_changed = orb_render.set_theme(d.get("theme"))
@@ -2506,7 +2633,6 @@ def api_prefs_set():
     if h:
         native_window.set_window_alpha(h, float(d["opacity"]))
     backend.push_prefs(d)
-    return jsonify({"ok": True, "prefs": d})
 
 
 # ─────────────────────────── 窗口三态 ───────────────────────────
@@ -2967,35 +3093,40 @@ def api_mail_one():
     return jsonify({"ok": True, "message": backend.rate_messages([m])[0]})
 
 
-@app.get("/api/mail/body")
-def api_mail_body():
+def mail_body(mid: str) -> tuple[dict, int]:
     """一封信的全文。
 
     存量邮件是老版本抓的(只有头 + 4KB 摘要),点开的时候才现去 IMAP 补一次,
     补完连链接和附件一起回写进索引 —— 下次点开就是本地的了。
+    桌面和手机两个入口共用这一份。
     """
-    mid = request.args.get("id") or ""
     m = backend.mail.get(mid)
     if not m:
-        return jsonify({"ok": False, "error": "这封信不在本地索引里"}), 404
+        return {"ok": False, "error": "这封信不在本地索引里"}, 404
     text = mailparts.load_body(HERE / "data", mid)
     if text is None and "#" in mid:
         acc_id, uid = mid.rsplit("#", 1)
         acc = mailmod.get_account(acc_id)
         if not acc or not acc.get("password"):
-            return jsonify({"ok": False, "error": "这个账号已经不在了"}), 404
+            return {"ok": False, "error": "这个账号已经不在了"}, 404
         got, err = mailmod.fetch_one_body(
             acc, uid, HERE / "data", int(read_prefs().get("mailFileMB", 20)))
         if err:
-            return jsonify({"ok": False, "error": err}), 502
+            return {"ok": False, "error": err}, 502
         backend.mail.update(mid, {k: got[k] for k in
                                   ("links", "files", "has_body", "snippet")
                                   if k in got})
         m = backend.mail.get(mid) or m
         text = mailparts.load_body(HERE / "data", mid) or ""
-    return jsonify({"ok": True, "id": mid, "text": text or "",
-                    "links": m.get("links") or [],
-                    "files": m.get("files") or []})
+    return {"ok": True, "id": mid, "text": text or "",
+            "links": m.get("links") or [],
+            "files": m.get("files") or []}, 200
+
+
+@app.get("/api/mail/body")
+def api_mail_body():
+    d, status = mail_body(request.args.get("id") or "")
+    return jsonify(d), status
 
 
 @app.post("/api/mail/file")
@@ -3063,7 +3194,7 @@ def api_mail_analyze():
                  if backend.mail_ai.has(m["id"])
                  and "events" not in backend.mail_ai.get(m["id"])]
         dropped = backend.mail_ai.drop(stale)
-    started = backend.analyzer.analyze_now(force_all=redo)
+    started = backend.analyzer.analyze_now(force_all=redo, manual=True)
     return jsonify({"ok": True, "started": started, "dropped": dropped,
                     "ai": backend.analyzer.snapshot()})
 
@@ -3590,6 +3721,122 @@ def api_open():
         return jsonify({"ok": False})
     webbrowser.open(url)
     return jsonify({"ok": True})
+
+
+# ─────────────────────────── 手机版 ───────────────────────────
+#
+# 手机那个服务是另一个 Flask 应用(phone.create_app),只有手机要的十几个接口。
+# 这里是桌面这一侧:开关、配对码、设备列表、Tailscale 发布。全部在 TOKEN 后面。
+
+
+def _phone_app(stopping: threading.Event):
+    return phone.create_app(backend, SimpleNamespace(
+        gui_dir=GUI, read_prefs=read_prefs, context_prefix=context_prefix,
+        reply_note=applang.reply_note, mail_body=mail_body,
+        set_lang=set_lang_from_phone, regen_brief=regen_brief_from_phone,
+        accounts=mailmod.accounts_public,
+        version=appver.VERSION, stopping=stopping))
+
+
+phone_server = phone.PhoneServer(_phone_app)
+# tailscale status 要起两个子进程,设置页轮询配对码倒计时的时候不该每秒都起
+_ts_cache: dict = {"at": 0.0, "port": 0, "data": None}
+
+
+def phone_port() -> int:
+    try:
+        p = int(read_prefs().get("phonePort") or phone.DEFAULT_PORT)
+    except (TypeError, ValueError):
+        p = phone.DEFAULT_PORT
+    return p if 1024 <= p <= 65535 else phone.DEFAULT_PORT
+
+
+def start_phone() -> bool:
+    """设置里开着才起;关着就确保它停了。app.py 启动时调一次,开关拨动时也走这里。"""
+    if not read_prefs().get("phoneOn"):
+        phone_server.stop()
+        return False
+    return phone_server.start(phone_port())
+
+
+def _tailscale(port: int, fresh: bool) -> dict:
+    now = time.time()
+    c = _ts_cache
+    if fresh or c["data"] is None or c["port"] != port or now - c["at"] > 30:
+        c.update(at=now, port=port, data=phone.tailscale_status(port))
+    return c["data"]
+
+
+def phone_state(fresh_tailscale: bool = False) -> dict:
+    port = phone_port()
+    ts = _tailscale(port, fresh_tailscale)
+    pair = backend.phone_devices.pending_code()
+    out = {"on": bool(read_prefs().get("phoneOn")), "port": port,
+           "server": phone_server.state(), "tailscale": ts,
+           "devices": backend.phone_devices.devices(), "pair": pair,
+           "pair_url": "", "qr": None}
+    if pair:
+        # 配对码放在 # 后面:不会发给服务器,也就不会出现在任何日志里
+        base = ts.get("url") if ts.get("serving") else f"http://127.0.0.1:{port}/"
+        out["pair_url"] = base.rstrip("/") + "/#pair=" + pair["code"]
+        if ts.get("serving"):
+            out["qr"] = phone.qr_svg(out["pair_url"])
+    return out
+
+
+@app.get("/api/phone")
+def api_phone():
+    return jsonify(phone_state(request.args.get("fresh") == "1"))
+
+
+@app.post("/api/phone/toggle")
+def api_phone_toggle():
+    d = request.get_json(silent=True) or {}
+    on = bool(d.get("on")) if isinstance(d, dict) else False
+    write_prefs({"phoneOn": on})
+    if not on:
+        backend.phone_devices.cancel_code()
+    start_phone()
+    return jsonify(phone_state())
+
+
+@app.post("/api/phone/pair")
+def api_phone_pair():
+    if not phone_server.state()["running"]:
+        return jsonify({**phone_state(), "message": "先打开「允许手机访问」"}), 409
+    backend.phone_devices.issue_code()
+    return jsonify(phone_state())
+
+
+@app.post("/api/phone/pair/cancel")
+def api_phone_pair_cancel():
+    backend.phone_devices.cancel_code()
+    return jsonify(phone_state())
+
+
+@app.post("/api/phone/revoke")
+def api_phone_revoke():
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({"ok": False}), 400
+    if d.get("all"):
+        backend.phone_devices.revoke_all()
+    else:
+        backend.phone_devices.revoke(str(d.get("id") or ""))
+    return jsonify(phone_state())
+
+
+@app.post("/api/phone/tailscale")
+def api_phone_tailscale():
+    d = request.get_json(silent=True) or {}
+    action = d.get("action") if isinstance(d, dict) else ""
+    if action == "publish":
+        res = phone.tailscale_publish(phone_port())
+    elif action == "unpublish":
+        res = phone.tailscale_unpublish()
+    else:
+        return jsonify({"ok": False}), 400
+    return jsonify({**phone_state(fresh_tailscale=True), "result": res})
 
 
 def free_port() -> int:

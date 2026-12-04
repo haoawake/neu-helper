@@ -28,6 +28,7 @@ import json
 import os
 import re
 import select
+import sys
 import threading
 import time
 
@@ -44,6 +45,14 @@ FETCH_BATCH = 40               # 一次拉多少封
 POLL_SECONDS = 120             # 后台轮询间隔(IDLE 之外的兜底)
 WATCH_SECONDS = 10             # 长连接多久重 SELECT 一次(实测一次 0.22 秒)
 IDLE_RENEW = 24 * 60           # IDLE 每隔多久重开一次(RFC 说 < 29 分钟)
+# 一次网络读写最多等多久。**原来没设** —— 没设就是无限等:电脑睡一觉、
+# 换个网络,旧连接已经断了但本机不知道,收信线程就永远停在那次读上。
+# 2026-11-28 18:18 起一停两天多,锁一直没放,之后每轮轮询都被跳过,
+# 新信一封也没进来,过目也跟着停了(它是收信结束时顺带触发的)。
+IMAP_TIMEOUT = 60
+# 一轮收信超过这么久还没回来,就当它卡死了,另起一轮。超时之外的第二道保险:
+# 线程杀不掉,但至少不能让它一直占着"正在收信"这个位置
+FETCH_STUCK_SECONDS = 15 * 60
 
 IMAP_PRESETS = {
     "qq": {"host": "imap.qq.com", "port": 993, "label": "QQ 邮箱"},
@@ -204,6 +213,12 @@ def _strip_html(html_text: str) -> str:
     return _h.unescape(s)
 
 
+def _connect(acc: dict) -> imaplib.IMAP4_SSL:
+    """连上这个账号的 IMAP。**所有连接都走这里**,为的是那个超时(见 IMAP_TIMEOUT)。"""
+    return imaplib.IMAP4_SSL(acc["host"], int(acc.get("port") or 993),
+                             timeout=IMAP_TIMEOUT)
+
+
 def imap_set_seen(acc: dict, uid: str, seen: bool = True
                   ) -> tuple[bool, str | None]:
     """把服务器上那封信标成已读 / 未读。
@@ -213,7 +228,7 @@ def imap_set_seen(acc: dict, uid: str, seen: bool = True
     只动 `\\Seen` 这一个标记,不删信、不移动、不碰别的标记。
     """
     try:
-        with imaplib.IMAP4_SSL(acc["host"], int(acc.get("port") or 993)) as M:
+        with _connect(acc) as M:
             M.login(acc["email"], acc["password"])
             typ, _ = M.select("INBOX")          # 注意:这里不能 readonly
             if typ != "OK":
@@ -243,7 +258,7 @@ def imap_set_seen_many(acc: dict, uids: list[str], seen: bool = True
         return 0, None
     done = 0
     try:
-        with imaplib.IMAP4_SSL(acc["host"], int(acc.get("port") or 993)) as M:
+        with _connect(acc) as M:
             M.login(acc["email"], acc["password"])
             typ, _ = M.select("INBOX")          # 同样不能 readonly
             if typ != "OK":
@@ -264,7 +279,7 @@ def imap_set_seen_many(acc: dict, uids: list[str], seen: bool = True
 def imap_probe(acc: dict) -> tuple[bool, str | None]:
     """能不能登上去。返回 (ok, 错误说明)。"""
     try:
-        with imaplib.IMAP4_SSL(acc["host"], int(acc.get("port") or 993)) as M:
+        with _connect(acc) as M:
             M.login(acc["email"], acc["password"])
             M.select("INBOX", readonly=True)
         return True, None
@@ -296,7 +311,7 @@ def imap_fetch(acc: dict, limit: int = FETCH_BATCH,
     known = known or set()
     out: list[dict] = []
     try:
-        with imaplib.IMAP4_SSL(acc["host"], int(acc.get("port") or 993)) as M:
+        with _connect(acc) as M:
             M.login(acc["email"], acc["password"])
             M.select("INBOX", readonly=True)
             if only_uids:
@@ -582,7 +597,12 @@ class MailFetcher:
         # 正文和附件往哪儿落。不给就只解析不落盘(测试用)
         self.data_root = data_root
         self.max_file_mb_getter = max_file_mb_getter
+        # 只护着下面这几个字段的读写。原来这把锁本身就是"正在收信"的标记,
+        # 一轮卡死就永远不放 —— 现在"在不在收"看 running + 开跑时刻,
+        # 卡太久的那一轮直接作废(见 fetch_now)
         self._lock = threading.Lock()
+        self._gen = 0                       # 第几轮;作废的那一轮回来时靠它认出自己
+        self._started = 0.0                 # 这一轮的开跑时刻(monotonic)
         self.state = {"running": False, "last": None, "added": 0, "errors": []}
 
     def snapshot(self) -> dict:
@@ -593,11 +613,24 @@ class MailFetcher:
         return d
 
     def fetch_now(self) -> bool:
-        if not self._lock.acquire(blocking=False):
-            return False
-        # 同上:调用方要能立刻从 snapshot() 里看到"在跑"
-        self.state["running"] = True
-        threading.Thread(target=self._run, daemon=True, name="mailfetch").start()
+        with self._lock:
+            if self.state["running"]:
+                age = time.monotonic() - self._started
+                if age < FETCH_STUCK_SECONDS:
+                    return False
+                print(f"[mail] 上一轮收信 {age / 60:.0f} 分钟还没回来,不等了,另起一轮",
+                      file=sys.stderr, flush=True)
+            self._gen += 1
+            gen = self._gen
+            self._started = time.monotonic()
+            # 同上:调用方要能立刻从 snapshot() 里看到"在跑"
+            self.state["running"] = True
+        try:
+            threading.Thread(target=self._run, args=(gen,), daemon=True,
+                             name="mailfetch").start()
+        except Exception:
+            self.state["running"] = False
+            raise
         return True
 
     def _emit(self, **kw) -> None:
@@ -608,7 +641,12 @@ class MailFetcher:
             except Exception:
                 pass
 
-    def _run(self) -> None:
+    def _run(self, gen: int = 0) -> None:
+        # 被 fetch_now 判成卡死、已经有新一轮接手的话,这一轮回来时只把拉到的信
+        # 并进去(信是真的),界面状态和账号记录不碰 —— 那是新一轮的
+        current = lambda: gen == self._gen
+        if not current():
+            return
         try:
             self._emit(running=True, added=0, errors=[])
             total = 0
@@ -620,25 +658,31 @@ class MailFetcher:
                     max_file_mb=(self.max_file_mb_getter()
                                  if self.max_file_mb_getter else
                                  mailparts.DEFAULT_MAX_FILE_MB))
+                if not err:
+                    total += self.store.merge(msgs)
+                if not current():
+                    continue
+                name = acc.get("label") or acc.get("id")
                 if err:
-                    self.state["errors"].append(f"{acc.get('label') or acc.get('id')}: {err}")
+                    self.state["errors"].append(f"{name}: {err}")
+                    # 进日志,但同一个错只记一次 —— 密码错了的话每两分钟就是一行
+                    if err != acc.get("last_error"):
+                        print(f"[mail] {name} 收信失败:{err}", file=sys.stderr, flush=True)
                     acc["last_error"] = err
                 else:
+                    if acc.get("last_error"):
+                        print(f"[mail] {name} 恢复了", file=sys.stderr, flush=True)
                     acc["last_error"] = None
                     acc["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    total += self.store.merge(msgs)
                 _save_account({k: acc[k] for k in
                                ("id", "last_error", "last_sync") if k in acc})
-            self._emit(running=False, added=total,
-                       last=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            if current():
+                self._emit(running=False, added=total,
+                           last=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         except Exception as exc:
-            self.state["errors"].append(f"{type(exc).__name__}: {exc}")
-            self._emit(running=False)
-        finally:
-            try:
-                self._lock.release()
-            except RuntimeError:
-                pass
+            if current():
+                self.state["errors"].append(f"{type(exc).__name__}: {exc}")
+                self._emit(running=False)
 
     def start_scheduler(self, enabled_getter=None) -> None:
         def loop():
@@ -710,12 +754,15 @@ class IdleWatcher:
                 backoff = min(300, backoff * 2)
 
     def _session(self, acc: dict) -> None:
-        with imaplib.IMAP4_SSL(acc["host"], int(acc.get("port") or 993)) as M:
+        with _connect(acc) as M:
             M.login(acc["email"], acc["password"])
             n = int(M.select("INBOX", readonly=True)[1][0])
             can_idle = "IDLE" in M.capabilities
             sock = M.socket()
-            sock.settimeout(None)            # 等多久由 select 决定
+            # 等新信靠 select(见 _wait),这个超时只管"一次读写卡住多久算断"。
+            # 原来设的是 None(无限等):连接死了之后,重新 SELECT 收件箱那一步
+            # 永远等不到回音,这条线程就停在"盯着(N 封)"上,再也不重连
+            sock.settimeout(IMAP_TIMEOUT)
             self.state[acc["id"]] = f"盯着({n} 封)"
             while not self._stop.is_set() and self.enabled():
                 self._wait(M, sock, can_idle)

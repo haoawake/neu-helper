@@ -3236,3 +3236,25 @@ body.no-anim .upd-bar.is-flash { animation: none; }
 #todayError { color: var(--critical); font-size: 12px; }
 html[data-theme="pixel"] .today-panel, html[data-theme="pixel"] .today-source { border-radius: 0; }
 @media (max-width: 600px) { .today-panel { padding: 14px; } .today-source { flex-basis: 120px; } }
+
+
+/* ─────────── 设置 → 手机 ─────────── */
+.phone-pair { display: flex; gap: 16px; align-items: center; margin: 6px 0 4px; }
+.phone-qr { width: 132px; height: 132px; border-radius: 10px; background: #fff; padding: 6px;
+            box-shadow: var(--shadow-sm); flex: none; image-rendering: pixelated; }
+.phone-pair-text { min-width: 0; }
+.phone-code { font: 700 30px/1.15 ui-monospace, "Cascadia Mono", Consolas, monospace;
+              letter-spacing: 4px; color: var(--text-primary); }
+/* 二维码右边那几行不跟设置页的「值那一列」对齐 —— 旁边已经有二维码占着了 */
+.phone-pair .pref-hint { margin-left: 0; }
+.phone-url { overflow-wrap: anywhere; }
+.phone-devs .pref-hint { margin-left: 0; }
+.phone-ts-out { white-space: pre-wrap; word-break: break-word; }
+.phone-ts-out a { color: var(--accent); cursor: pointer; }
+.phone-devs { margin-top: 8px; }
+.phone-dev { display: flex; align-items: center; gap: 10px; padding: 8px 0;
+             border-top: 1px solid var(--hairline); }
+.phone-dev:first-child { border-top: 0; }
+.phone-dev-main { flex: 1; min-width: 0; }
+.phone-dev-name { font-weight: 600; color: var(--text-primary); }
+.phone-dev-meta { font-size: 12px; color: var(--text-muted); }
