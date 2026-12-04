@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .label import clean_label, view
@@ -92,9 +93,21 @@ def batches(ed: EvalDir, per: int = PER_BATCH) -> list[tuple[str, list[dict]]]:
 
 
 def _when(e: dict) -> str:
-    dt = mailai.mail_dt(e)
-    if dt is None:
+    """收信时间,按美国太平洋时间写 —— 批次说明里写明了是 US Pacific。
+
+    原来用的是 mailai.mail_dt,也就是**跑这个命令的机器**的时区:在太平洋时区的
+    机器上两者一致,换一台机器(CI 是 UTC)就差几个小时,说明和数字对不上。
+    不用 zoneinfo 的理由同 mailai(Windows 没有时区库);夏令时用 mailai._us_dst,
+    切换当天那几个小时不管。
+    """
+    try:
+        dt = datetime.fromisoformat(str(e.get("ts") or ""))
+    except ValueError:
         return e.get("ts") or "(unknown)"
+    if dt.tzinfo:
+        utc = dt.astimezone(timezone.utc)
+        hours = -7 if mailai._us_dst((utc - timedelta(hours=8)).date()) else -8
+        dt = utc.astimezone(timezone(timedelta(hours=hours)))
     return f"{dt:%Y-%m-%d} {_WEEK[dt.weekday()]} {dt:%H:%M}"
 
 

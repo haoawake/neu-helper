@@ -163,8 +163,10 @@ class LlmLabelTests(unittest.TestCase):
             self.assertEqual(man['batch_04']['owner'], 'synthetic-law')
             b1 = z.read('batches/batch_01.md').decode('utf-8')
             self.assertIn('program', b1)
-            self.assertIn('2026-10-05 Mon 10:00', b1)
+            self.assertIn('2026-10-05 Mon 10:00', b1)       # 按太平洋时间写,不随本机时区变
             self.assertNotIn('```x```', b1)                 # 正文里的围栏不能把格式撑破
+            b4 = z.read('batches/batch_04.md').decode('utf-8')
+            self.assertIn('2026-11-03 Tue 09:00', b4)       # 11 月 1 日起是太平洋标准时
             self.assertNotIn('intended', z.read('batches/batch_04.md').decode('utf-8'))
             self.assertIn('6 emails in 4 batches', z.read('PROMPT.md').decode('utf-8'))
 
